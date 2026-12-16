@@ -1,4 +1,4 @@
-"""Token-authenticated pairing, dashboard, and scoped room-action HTTP endpoints."""
+"""Token-authenticated pairing, dashboard, energy, and scoped room-action HTTP endpoints."""
 
 from __future__ import annotations
 
@@ -18,6 +18,12 @@ _LOGGER = logging.getLogger(__name__)
 
 MAX_ENTITIES = 64
 MAX_WIDGETS = 8
+MIN_ENERGY_CIRCLES = 2
+MAX_ENERGY_CIRCLES = 6
+MAX_ENERGY_STATS = 4
+MAX_ENERGY_DEVICES = 8
+MAX_ENERGY_FAVORITES = 2
+ENERGY_LAYOUTS = ("auto", "single_row", "grid_2", "grid_3")
 MAX_BODY_BYTES = 2048
 
 ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off", "set_brightness", "set_kelvin", "set_rgb"}
@@ -164,13 +170,13 @@ class ClaimView(BaseView):
 
 
 class DashboardView(BaseView):
-    """Return the room-scoped dashboard payload for the authenticated display."""
+    """Return the room-scoped dashboard and energy payload for the authenticated display."""
 
     url = "/api/home_control_center/dashboard"
     name = "api:home_control_center:dashboard"
 
     async def get(self, request: web.Request) -> web.Response:
-        """Fetch current widgets, media player, scenes, lights, switches, and devices."""
+        """Fetch current widgets, media player, scenes, lights, switches, devices, and energy."""
         bridge = current(self.hass)
         auth = bridge.authenticate(request) if bridge else None
         if not auth:
@@ -180,18 +186,18 @@ class DashboardView(BaseView):
 
 
 class ActionView(BaseView):
-    """Execute a scoped control action on a light, switch, scene, or default media player."""
+    """Execute a scoped control action or toggle one of the two favorite energy meters."""
 
     url = "/api/home_control_center/action"
     name = "api:home_control_center:action"
 
     async def post(self, request: web.Request) -> web.Response:
-        """Validate entity scope and action, call HA service, and return updated dashboard."""
+        """Validate entity scope and action, execute it, and return updated dashboard."""
         bridge = current(self.hass)
         auth = bridge.authenticate(request) if bridge else None
         if not auth:
             return json_no_store({"error": "unauthorized"}, 401)
-        _, profile = auth
+        profile_id, profile = auth
 
         data = await read_json_body(request)
         if not data:
@@ -201,6 +207,15 @@ class ActionView(BaseView):
         action = data.get("action")
         if not isinstance(entity_id, str) or not isinstance(action, str):
             return json_no_store({"error": "invalid_request"}, 400)
+
+        if action == "toggle_energy_favorite":
+            updated = toggle_energy_favorite(profile, entity_id)
+            if updated is None:
+                return json_no_store({"error": "forbidden"}, 403)
+            profiles = dict(bridge.profiles)
+            profiles[profile_id] = updated
+            bridge.save(profiles)
+            return json_no_store(build_dashboard(self.hass, updated))
 
         service_call = validate_scoped_action(
             self.hass, profile, entity_id, action, data.get("value"), data.get("rgb")
@@ -216,6 +231,23 @@ class ActionView(BaseView):
             return json_no_store({"error": "service_failed"}, 502)
 
         return json_no_store(build_dashboard(self.hass, profile))
+
+
+def toggle_energy_favorite(profile: dict[str, Any], entity_id: str) -> dict[str, Any] | None:
+    """Toggle an energy meter's favorite state (keeping at most 2 favorites) inside a profile."""
+    energy = dict(profile.get("energy") or {})
+    devices = list(energy.get("devices") or [])[:MAX_ENERGY_DEVICES]
+    if entity_id not in devices:
+        return None
+    favorites = [f for f in (energy.get("favorites") or []) if f in devices]
+    if entity_id in favorites:
+        favorites.remove(entity_id)
+    elif len(favorites) < MAX_ENERGY_FAVORITES:
+        favorites.append(entity_id)
+    else:
+        favorites = [favorites[-1], entity_id]
+    energy["favorites"] = favorites[:MAX_ENERGY_FAVORITES]
+    return {**profile, "energy": energy}
 
 
 def _effective_area(entry: Any, devices: Any) -> str | None:
@@ -283,6 +315,19 @@ def _light_capabilities(state: Any) -> dict[str, Any]:
     return extra
 
 
+def _float_state(hass: Any, entity_id: str | None) -> float | None:
+    """Parse a sensor's numeric state, returning None if missing or unavailable."""
+    if not entity_id:
+        return None
+    state = hass.states.get(entity_id)
+    if not state or state.state in ("unavailable", "unknown", ""):
+        return None
+    try:
+        return float(state.state)
+    except (ValueError, TypeError):
+        return None
+
+
 def _serialize_entity(
     hass: Any,
     entities: Any,
@@ -326,6 +371,61 @@ def _serialize_entity(
     if include_light and state:
         obj.update(_light_capabilities(state))
     return obj
+
+
+def _build_energy(hass: Any, entities: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    """Build the configured energy circles, daily stats, flow values, and device meters."""
+    cfg = profile.get("energy") or {}
+    layout = cfg.get("layout", "auto")
+    if layout not in ENERGY_LAYOUTS:
+        layout = "auto"
+
+    circles = []
+    for entity_id in (cfg.get("circles") or [])[:MAX_ENERGY_CIRCLES]:
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            circles.append(obj)
+
+    stats = []
+    for entity_id in (cfg.get("stats") or [])[:MAX_ENERGY_STATS]:
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            stats.append(obj)
+
+    favorites = set((cfg.get("favorites") or [])[:MAX_ENERGY_FAVORITES])
+    devices = []
+    for entity_id in (cfg.get("devices") or [])[:MAX_ENERGY_DEVICES]:
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            obj["favorite"] = entity_id in favorites
+            devices.append(obj)
+
+    grid_w = _float_state(hass, cfg.get("grid_power"))
+    solar_w = _float_state(hass, cfg.get("solar_power"))
+    if grid_w is not None and solar_w is not None:
+        home_w: float | None = max(0.0, round(grid_w + solar_w, 1))
+    elif grid_w is not None:
+        home_w = max(0.0, round(grid_w, 1))
+    else:
+        home_w = None
+
+    flow = {
+        "grid_w": round(grid_w, 1) if grid_w is not None else None,
+        "solar_w": round(solar_w, 1) if solar_w is not None else None,
+        "home_w": home_w,
+        "grid_kwh": _float_state(hass, cfg.get("grid_today")),
+        "solar_kwh": _float_state(hass, cfg.get("solar_today")),
+        "return_kwh": _float_state(hass, cfg.get("return_today")),
+        "cost_eur": _float_state(hass, cfg.get("cost_today")),
+        "gas_m3": _float_state(hass, cfg.get("gas_today")),
+    }
+    return {
+        "layout": layout,
+        "circles": circles,
+        "stats": stats,
+        "devices": devices,
+        "flow": flow,
+    }
 
 
 def validate_scoped_action(
@@ -399,7 +499,7 @@ def validate_scoped_action(
 
 
 def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Project a display profile's area entities, widgets, scenes, and default media player."""
+    """Project a display profile's area entities, widgets, scenes, media player, and energy."""
     entities = entity_registry.async_get(hass)
     devices = device_registry.async_get(hass)
     areas = area_registry.async_get(hass)
@@ -417,6 +517,7 @@ def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
         "lights": [],
         "switches": [],
         "devices": [],
+        "energy": _build_energy(hass, entities, profile),
     }
     used: set[str] = set()
     if media_obj:

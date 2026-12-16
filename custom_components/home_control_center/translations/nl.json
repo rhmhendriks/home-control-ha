@@ -17,6 +17,7 @@
         "menu_options": {
           "add": "Scherm toevoegen",
           "edit": "Scherm bewerken",
+          "energy": "Energie-instellingen per scherm",
           "remove": "Scherm verwijderen",
           "revoke": "Koppeling intrekken / opnieuw koppelen",
           "pair": "Eenmalige koppelcode aanmaken"
@@ -29,6 +30,30 @@
         "title": "Scherm bewerken",
         "data": {
           "profile": "Schermprofiel"
+        }
+      },
+      "energy": {
+        "title": "Energie-instellingen",
+        "data": {
+          "profile": "Kies het schermprofiel"
+        }
+      },
+      "energy_config": {
+        "title": "Energie voor scherm instellen",
+        "description": "Kies 2 tot 6 hoofdcirkels en layout voor het rustscherm, plus de verbruikers en 2 favorieten (die je ook direct op het scherm kunt wisselen).",
+        "data": {
+          "circles": "Hoofdcirkels op rustscherm (2 tot 6 sensoren, in volgorde)",
+          "layout": "Indeling van de cirkels",
+          "stats": "Extra dagwaarden onder cirkels (max. 4 sensoren)",
+          "devices": "Individuele verbruikers op Energie-pagina (max. 8)",
+          "favorites": "2 favoriete apparaten op rustscherm",
+          "grid_power": "Stroomdiagram: actueel netvermogen (W, bijv. P1 meter)",
+          "solar_power": "Stroomdiagram: actuele zonne-opwek (W)",
+          "grid_today": "Dagverbruik / netafname vandaag (kWh)",
+          "solar_today": "Zonne-opwek vandaag (kWh)",
+          "return_today": "Teruglevering vandaag (kWh)",
+          "cost_today": "Kosten vandaag (€)",
+          "gas_today": "Gasverbruik vandaag (m³)"
         }
       },
       "remove": {
@@ -61,7 +86,12 @@
       "name_empty": "Vul een naam in voor het scherm.",
       "name_too_long": "De naam mag maximaal 80 tekens bevatten.",
       "too_many_widgets": "Kies maximaal acht widgets.",
-      "too_many_profiles": "Er worden maximaal 64 schermen ondersteund."
+      "too_many_profiles": "Er worden maximaal 64 schermen ondersteund.",
+      "invalid_circle_count": "Kies 2 tot en met 6 cirkels (of laat leeg).",
+      "invalid_layout": "Ongeldige cirkel-indeling.",
+      "too_many_stats": "Kies maximaal 4 extra dagwaarden.",
+      "too_many_energy_devices": "Kies maximaal 8 individuele verbruikers.",
+      "too_many_favorites": "Kies maximaal 2 favoriete apparaten."
     },
     "abort": {
       "no_profiles": "Voeg eerst een schermprofiel toe."

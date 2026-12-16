@@ -240,6 +240,58 @@ class DashboardAndActionTests(unittest.TestCase):
             api.validate_scoped_action(self.hass, self.profile, "light.keuken", "toggle")
         )
 
+    def test_energy_projection_and_favorite_toggle(self) -> None:
+        self.hass.entity_registry.entities["sensor.p1_power"] = FakeEntityEntry("sensor.p1_power")
+        self.hass.entity_registry.entities["sensor.pv_power"] = FakeEntityEntry("sensor.pv_power")
+        self.hass.entity_registry.entities["sensor.plug_1"] = FakeEntityEntry("sensor.plug_1")
+        self.hass.entity_registry.entities["sensor.plug_2"] = FakeEntityEntry("sensor.plug_2")
+        self.hass.entity_registry.entities["sensor.plug_3"] = FakeEntityEntry("sensor.plug_3")
+        self.hass.states.entities["sensor.p1_power"] = FakeState(
+            "sensor.p1_power", "592.0", "P1 Net", {"unit_of_measurement": "W"}
+        )
+        self.hass.states.entities["sensor.pv_power"] = FakeState(
+            "sensor.pv_power", "120.0", "Zon", {"unit_of_measurement": "W"}
+        )
+        self.hass.states.entities["sensor.plug_1"] = FakeState(
+            "sensor.plug_1", "86", "Koelkast", {"unit_of_measurement": "W"}
+        )
+        self.hass.states.entities["sensor.plug_2"] = FakeState(
+            "sensor.plug_2", "140", "Vaatwasser", {"unit_of_measurement": "W"}
+        )
+        self.hass.states.entities["sensor.plug_3"] = FakeState(
+            "sensor.plug_3", "55", "TV", {"unit_of_measurement": "W"}
+        )
+        profile = {
+            **self.profile,
+            "energy": {
+                "layout": "grid_3",
+                "circles": ["sensor.p1_power", "sensor.pv_power"],
+                "stats": [],
+                "devices": ["sensor.plug_1", "sensor.plug_2", "sensor.plug_3"],
+                "favorites": ["sensor.plug_1", "sensor.plug_2"],
+                "grid_power": "sensor.p1_power",
+                "solar_power": "sensor.pv_power",
+            },
+        }
+        dash = api.build_dashboard(self.hass, profile)
+        energy = dash["energy"]
+        self.assertEqual(energy["layout"], "grid_3")
+        self.assertEqual([c["id"] for c in energy["circles"]], ["sensor.p1_power", "sensor.pv_power"])
+        self.assertEqual(energy["flow"]["grid_w"], 592.0)
+        self.assertEqual(energy["flow"]["solar_w"], 120.0)
+        self.assertEqual(energy["flow"]["home_w"], 712.0)
+        self.assertEqual([d["favorite"] for d in energy["devices"]], [True, True, False])
+
+        # Toggling plug_3 replaces oldest favorite (plug_1 -> [plug_2, plug_3]).
+        updated = api.toggle_energy_favorite(profile, "sensor.plug_3")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["energy"]["favorites"], ["sensor.plug_2", "sensor.plug_3"])
+        # Toggling plug_2 removes it -> [plug_3].
+        updated2 = api.toggle_energy_favorite(updated, "sensor.plug_2")
+        self.assertEqual(updated2["energy"]["favorites"], ["sensor.plug_3"])
+        # Unknown sensor must be rejected.
+        self.assertIsNone(api.toggle_energy_favorite(profile, "sensor.unknown"))
+
 
 if __name__ == "__main__":
     unittest.main()
