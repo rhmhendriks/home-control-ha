@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hmac
 import json
 import logging
 import secrets
+import time
 from typing import Any
 
 from aiohttp import web
@@ -24,6 +26,8 @@ MAX_ENERGY_STATS = 4
 MAX_ENERGY_DEVICES = 8
 MAX_ENERGY_FAVORITES = 2
 ENERGY_LAYOUTS = ("auto", "single_row", "grid_2", "grid_3")
+ENERGY_PERIODS = ("day", "week", "month", "year")
+STAT_CACHE_TTL = 30.0
 MAX_BODY_BYTES = 2048
 
 ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off", "set_brightness", "set_kelvin", "set_rgb"}
@@ -33,6 +37,7 @@ ALLOWED_MEDIA_ACTIONS = {"media_play_pause", "volume_up", "volume_down", "volume
 
 COLOR_MODES = {"hs", "rgb", "rgbw", "rgbww", "xy"}
 DIM_MODES = {"brightness", "color_temp", "white"} | COLOR_MODES
+CUMULATIVE_STATE_CLASSES = {"total_increasing", "total"}
 
 
 def json_no_store(data: dict[str, Any], status: int = 200) -> web.Response:
@@ -64,6 +69,7 @@ class Bridge:
         self.hass = hass
         self.entry = entry
         self.pairing = Pairing()
+        self.stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
         self.active = True
 
     @property
@@ -182,7 +188,12 @@ class DashboardView(BaseView):
         if not auth:
             return json_no_store({"error": "unauthorized"}, 401)
         _, profile = auth
-        return json_no_store(build_dashboard(self.hass, profile))
+        raw_period = request.query.get("period", "day") if hasattr(request, "query") else "day"
+        period = raw_period if raw_period in ENERGY_PERIODS else "day"
+        payload = await async_build_dashboard(
+            self.hass, profile, period=period, stat_cache=bridge.stat_cache
+        )
+        return json_no_store(payload)
 
 
 class ActionView(BaseView):
@@ -205,17 +216,23 @@ class ActionView(BaseView):
 
         entity_id = data.get("entity_id")
         action = data.get("action")
+        raw_period = data.get("period", "day")
+        period = raw_period if raw_period in ENERGY_PERIODS else "day"
         if not isinstance(entity_id, str) or not isinstance(action, str):
             return json_no_store({"error": "invalid_request"}, 400)
 
         if action == "toggle_energy_favorite":
-            updated = toggle_energy_favorite(profile, entity_id)
+            ha_sources = await _async_get_ha_energy_sources(self.hass)
+            updated = toggle_energy_favorite(profile, entity_id, ha_sources["devices"])
             if updated is None:
                 return json_no_store({"error": "forbidden"}, 403)
             profiles = dict(bridge.profiles)
             profiles[profile_id] = updated
             bridge.save(profiles)
-            return json_no_store(build_dashboard(self.hass, updated))
+            payload = await async_build_dashboard(
+                self.hass, updated, period=period, stat_cache=bridge.stat_cache
+            )
+            return json_no_store(payload)
 
         service_call = validate_scoped_action(
             self.hass, profile, entity_id, action, data.get("value"), data.get("rgb")
@@ -230,13 +247,21 @@ class ActionView(BaseView):
             _LOGGER.exception("Failed executing %s.%s for %s", domain, service, entity_id)
             return json_no_store({"error": "service_failed"}, 502)
 
-        return json_no_store(build_dashboard(self.hass, profile))
+        payload = await async_build_dashboard(
+            self.hass, profile, period=period, stat_cache=bridge.stat_cache
+        )
+        return json_no_store(payload)
 
 
-def toggle_energy_favorite(profile: dict[str, Any], entity_id: str) -> dict[str, Any] | None:
+def toggle_energy_favorite(
+    profile: dict[str, Any],
+    entity_id: str,
+    ha_devices: list[str] | None = None,
+) -> dict[str, Any] | None:
     """Toggle an energy meter's favorite state (keeping at most 2 favorites) inside a profile."""
     energy = dict(profile.get("energy") or {})
-    devices = list(energy.get("devices") or [])[:MAX_ENERGY_DEVICES]
+    configured = list(energy.get("devices") or [])
+    devices = (configured if configured else list(ha_devices or []))[:MAX_ENERGY_DEVICES]
     if entity_id not in devices:
         return None
     favorites = [f for f in (energy.get("favorites") or []) if f in devices]
@@ -328,6 +353,295 @@ def _float_state(hass: Any, entity_id: str | None) -> float | None:
         return None
 
 
+def _is_cumulative_sensor(hass: Any, entity_id: str) -> bool:
+    """Return True if an entity represents a cumulative counter (e.g. total_increasing)."""
+    state = hass.states.get(entity_id)
+    if not state:
+        return False
+    state_class = state.attributes.get("state_class")
+    if state_class in CUMULATIVE_STATE_CLASSES:
+        return True
+    return False
+
+
+def _format_period_value(value: float, unit: str | None) -> str:
+    """Format a period delta into a compact string matching Home Assistant conventions."""
+    if unit in ("m³", "m3", "€", "EUR"):
+        return f"{value:.2f}"
+    if abs(value) >= 100.0:
+        return f"{value:.0f}"
+    if abs(value) >= 10.0:
+        return f"{value:.1f}"
+    if abs(value) < 0.005:
+        return "0"
+    return f"{value:.2f}"
+
+
+def _period_window(
+    period: str, now_local: datetime | None = None
+) -> tuple[datetime, datetime, str]:
+    """Compute UTC [start, end) and recorder granularity for day/week/month/year."""
+    if now_local is None:
+        try:
+            from homeassistant.util import dt as dt_util  # noqa: PLC0415
+
+            now_local = dt_util.now()
+        except Exception:  # noqa: BLE001
+            now_local = datetime.now(timezone.utc)
+
+    if period == "week":
+        start_local = (now_local - timedelta(days=now_local.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        stat_period = "hour"
+    elif period == "month":
+        start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        stat_period = "day"
+    elif period == "year":
+        start_local = now_local.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        stat_period = "day"
+    else:
+        start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        stat_period = "hour"
+
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = now_local.astimezone(timezone.utc)
+    return start_utc, end_utc, stat_period
+
+
+def _find_fossil_sensor(hass: Any) -> str | None:
+    """Auto-discover a CO2 Signal / Electricity Maps grid fossil fuel percentage sensor."""
+    all_states: list[Any] = []
+    if hasattr(hass.states, "async_all"):
+        try:
+            all_states = list(hass.states.async_all("sensor"))
+        except Exception:  # noqa: BLE001
+            all_states = []
+    elif hasattr(hass.states, "entities"):
+        all_states = list(hass.states.entities.values())
+
+    for st in all_states:
+        eid = getattr(st, "entity_id", "")
+        if not eid.startswith("sensor."):
+            continue
+        if "fossil_fuel_percentage" in eid:
+            return eid
+    return None
+
+
+async def _async_get_ha_energy_sources(hass: Any) -> dict[str, Any]:
+    """Read native Home Assistant Energy Dashboard preferences if configured."""
+    out: dict[str, Any] = {
+        "grid_from": [],
+        "grid_to": [],
+        "grid_cost": [],
+        "grid_comp": [],
+        "grid_power": [],
+        "solar": [],
+        "solar_power": [],
+        "gas": [],
+        "gas_cost": [],
+        "water": [],
+        "water_cost": [],
+        "devices": [],
+        "fossil_pct": None,
+    }
+    try:
+        from homeassistant.components.energy.data import async_get_manager  # noqa: PLC0415
+
+        manager = await async_get_manager(hass)
+        data = manager.data if manager else None
+    except Exception:  # noqa: BLE001
+        data = None
+
+    if isinstance(data, dict):
+        for src in data.get("energy_sources") or []:
+            if not isinstance(src, dict):
+                continue
+            src_type = src.get("type")
+            if src_type == "grid":
+                # HA 2025.12+ flat grid schema
+                if src.get("stat_energy_from"):
+                    out["grid_from"].append(src["stat_energy_from"])
+                if src.get("stat_cost"):
+                    out["grid_cost"].append(src["stat_cost"])
+                if src.get("stat_energy_to"):
+                    out["grid_to"].append(src["stat_energy_to"])
+                if src.get("stat_compensation"):
+                    out["grid_comp"].append(src["stat_compensation"])
+                if src.get("stat_rate"):
+                    out["grid_power"].append(src["stat_rate"])
+                # Legacy HA flow_from / flow_to schema
+                for flow in src.get("flow_from") or []:
+                    if isinstance(flow, dict):
+                        if flow.get("stat_energy_from"):
+                            out["grid_from"].append(flow["stat_energy_from"])
+                        if flow.get("stat_cost"):
+                            out["grid_cost"].append(flow["stat_cost"])
+                for flow in src.get("flow_to") or []:
+                    if isinstance(flow, dict):
+                        if flow.get("stat_energy_to"):
+                            out["grid_to"].append(flow["stat_energy_to"])
+                        if flow.get("stat_compensation"):
+                            out["grid_comp"].append(flow["stat_compensation"])
+            elif src_type == "solar":
+                if src.get("stat_energy_from"):
+                    out["solar"].append(src["stat_energy_from"])
+                if src.get("stat_rate"):
+                    out["solar_power"].append(src["stat_rate"])
+            elif src_type == "gas":
+                if src.get("stat_energy_from"):
+                    out["gas"].append(src["stat_energy_from"])
+                if src.get("stat_cost"):
+                    out["gas_cost"].append(src["stat_cost"])
+            elif src_type == "water":
+                if src.get("stat_energy_from"):
+                    out["water"].append(src["stat_energy_from"])
+                if src.get("stat_cost"):
+                    out["water_cost"].append(src["stat_cost"])
+
+        for dev in data.get("device_consumption") or []:
+            if isinstance(dev, dict) and dev.get("stat_consumption"):
+                out["devices"].append(dev["stat_consumption"])
+
+    out["fossil_pct"] = _find_fossil_sensor(hass)
+    return out
+
+
+async def _async_query_statistics(
+    hass: Any,
+    stat_ids: set[str],
+    start_utc: datetime,
+    end_utc: datetime,
+    stat_period: str,
+    stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Query HA Recorder statistics_during_period with a short TTL cache."""
+    clean_ids = {sid for sid in stat_ids if isinstance(sid, str) and sid}
+    if not clean_ids:
+        return {}
+
+    now_mono = time.monotonic()
+    cache_key = (tuple(sorted(clean_ids)), stat_period, int(start_utc.timestamp()))
+    if stat_cache is not None and cache_key in stat_cache:
+        cached_at, cached_val = stat_cache[cache_key]
+        if now_mono - cached_at < STAT_CACHE_TTL:
+            return cached_val
+
+    try:
+        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+        from homeassistant.components.recorder.statistics import (  # noqa: PLC0415
+            statistics_during_period,
+        )
+
+        recorder = get_instance(hass)
+        result: dict[str, list[dict[str, Any]]] = await recorder.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start_utc,
+            end_utc,
+            clean_ids,
+            stat_period,
+            None,
+            {"change", "mean"},
+        )
+        # Early in the day (00:00-01:00) hourly stats may not have compiled yet; fall back to 5minute.
+        if stat_period == "hour":
+            missing = {sid for sid in clean_ids if not result.get(sid)}
+            if missing and (end_utc - start_utc) <= timedelta(hours=26):
+                short = await recorder.async_add_executor_job(
+                    statistics_during_period,
+                    hass,
+                    start_utc,
+                    end_utc,
+                    missing,
+                    "5minute",
+                    None,
+                    {"change", "mean"},
+                )
+                for sid, rows in short.items():
+                    if rows:
+                        result[sid] = rows
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Recorder statistics query unavailable", exc_info=True)
+        return {}
+
+    if stat_cache is not None:
+        if len(stat_cache) >= 32:
+            stat_cache.clear()
+        stat_cache[cache_key] = (now_mono, result)
+    return result
+
+
+def _sum_change(
+    stats_map: dict[str, list[dict[str, Any]]],
+    stat_ids: list[str],
+    allow_negative: bool = False,
+) -> float | None:
+    """Sum recorder 'change' rows across one or more statistic IDs."""
+    total = 0.0
+    found = False
+    for sid in stat_ids:
+        rows = stats_map.get(sid)
+        if not rows:
+            continue
+        for row in rows:
+            chg = row.get("change")
+            if isinstance(chg, (int, float)):
+                total += float(chg)
+                found = True
+    if not found:
+        return None
+    if not allow_negative and total < 0.0:
+        total = 0.0
+    return total
+
+
+def _compute_low_carbon_kwh(
+    hass: Any,
+    stats_map: dict[str, list[dict[str, Any]]],
+    grid_from_ids: list[str],
+    fossil_id: str | None,
+) -> float | None:
+    """Compute low-carbon grid import (kWh) matching HA's Energy Dashboard weighting."""
+    if not grid_from_ids or not fossil_id:
+        return None
+
+    fossil_rows = stats_map.get(fossil_id) or []
+    fossil_by_start: dict[Any, float] = {}
+    for row in fossil_rows:
+        mean = row.get("mean")
+        if isinstance(mean, (int, float)):
+            fossil_by_start[row.get("start")] = float(mean)
+
+    fallback_fossil: float | None = None
+    if fossil_by_start:
+        fallback_fossil = sum(fossil_by_start.values()) / len(fossil_by_start)
+    else:
+        fallback_fossil = _float_state(hass, fossil_id)
+
+    if fallback_fossil is None:
+        return None
+
+    low_carbon = 0.0
+    found = False
+    for sid in grid_from_ids:
+        for row in stats_map.get(sid) or []:
+            chg = row.get("change")
+            if not isinstance(chg, (int, float)):
+                continue
+            found = True
+            if chg <= 0:
+                continue
+            fp = fossil_by_start.get(row.get("start"), fallback_fossil)
+            low_share = max(0.0, min(1.0, 1.0 - (fp / 100.0)))
+            low_carbon += float(chg) * low_share
+
+    if not found:
+        return None
+    return round(low_carbon, 2)
+
+
 def _serialize_entity(
     hass: Any,
     entities: Any,
@@ -373,8 +687,216 @@ def _serialize_entity(
     return obj
 
 
-def _build_energy(hass: Any, entities: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Build the configured energy circles, daily stats, flow values, and device meters."""
+def _apply_cumulative_delta(
+    obj: dict[str, Any],
+    hass: Any,
+    stats_map: dict[str, list[dict[str, Any]]],
+    scope_label: str = "day",
+) -> dict[str, Any]:
+    """Replace a cumulative sensor's raw lifetime total with its recorder period delta."""
+    eid = obj["id"]
+    if not _is_cumulative_sensor(hass, eid):
+        obj["scope"] = "live"
+        return obj
+
+    obj["scope"] = scope_label
+    delta = _sum_change(stats_map, [eid], allow_negative=False)
+    if delta is not None:
+        # Keep unavailable sensors as None when they produced 0 recorded change today.
+        if obj["state"] is None and delta <= 0.0:
+            return obj
+        obj["state"] = _format_period_value(delta, obj.get("unit"))
+    elif obj["state"] is not None:
+        # Sensor is online with no recorded change rows yet in this period (e.g. 0 today).
+        if stats_map:
+            obj["state"] = _format_period_value(0.0, obj.get("unit"))
+    return obj
+
+
+def _resolve_sources(override: str | None, ha_defaults: list[str]) -> list[str]:
+    """Use an explicit profile sensor override when set, else native HA Energy sources."""
+    if override:
+        return [override]
+    return list(ha_defaults)
+
+
+async def _async_build_energy(
+    hass: Any,
+    entities: Any,
+    profile: dict[str, Any],
+    period: str = "day",
+    stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] | None = None,
+    now_local: datetime | None = None,
+) -> dict[str, Any]:
+    """Build circles (today for cumulative / live for W), HA Energy distribution, and devices."""
+    cfg = profile.get("energy") or {}
+    layout = cfg.get("layout", "auto")
+    if layout not in ENERGY_LAYOUTS:
+        layout = "auto"
+
+    ha_sources = await _async_get_ha_energy_sources(hass)
+
+    grid_from_ids = _resolve_sources(cfg.get("grid_today"), ha_sources["grid_from"])
+    grid_to_ids = _resolve_sources(cfg.get("return_today"), ha_sources["grid_to"])
+    solar_ids = _resolve_sources(cfg.get("solar_today"), ha_sources["solar"])
+    gas_ids = _resolve_sources(cfg.get("gas_today"), ha_sources["gas"])
+    water_ids = _resolve_sources(cfg.get("water_today"), ha_sources["water"])
+    fossil_id = cfg.get("fossil_pct") or ha_sources["fossil_pct"]
+
+    if cfg.get("cost_today"):
+        cost_ids = [cfg["cost_today"]]
+        comp_ids: list[str] = []
+    else:
+        cost_ids = list(ha_sources["grid_cost"]) + list(ha_sources["gas_cost"]) + list(ha_sources["water_cost"])
+        comp_ids = list(ha_sources["grid_comp"])
+
+    circle_ids = list(cfg.get("circles") or [])[:MAX_ENERGY_CIRCLES]
+    stat_ids_cfg = list(cfg.get("stats") or [])[:MAX_ENERGY_STATS]
+    raw_devices = list(cfg.get("devices") or [])
+    device_ids = (raw_devices if raw_devices else list(ha_sources["devices"]))[:MAX_ENERGY_DEVICES]
+
+    today_needed = {
+        eid
+        for eid in (circle_ids + stat_ids_cfg)
+        if _is_cumulative_sensor(hass, eid)
+    }
+    period_needed = set(
+        grid_from_ids + grid_to_ids + solar_ids + gas_ids + water_ids + cost_ids + comp_ids
+    )
+    if fossil_id:
+        period_needed.add(fossil_id)
+    for eid in device_ids:
+        if _is_cumulative_sensor(hass, eid):
+            period_needed.add(eid)
+
+    if period == "day":
+        start_utc, end_utc, stat_period = _period_window("day", now_local)
+        combined_stats = await _async_query_statistics(
+            hass, today_needed | period_needed, start_utc, end_utc, stat_period, stat_cache
+        )
+        today_stats = combined_stats
+        period_stats = combined_stats
+    else:
+        day_start, day_end, day_gran = _period_window("day", now_local)
+        per_start, per_end, per_gran = _period_window(period, now_local)
+        today_stats = (
+            await _async_query_statistics(hass, today_needed, day_start, day_end, day_gran, stat_cache)
+            if today_needed
+            else {}
+        )
+        period_stats = await _async_query_statistics(
+            hass, period_needed, per_start, per_end, per_gran, stat_cache
+        )
+
+    circles = []
+    for entity_id in circle_ids:
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            circles.append(_apply_cumulative_delta(obj, hass, today_stats, "day"))
+
+    stats = []
+    for entity_id in stat_ids_cfg:
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            stats.append(_apply_cumulative_delta(obj, hass, today_stats, "day"))
+
+    raw_favs = [f for f in (cfg.get("favorites") or []) if f in device_ids][:MAX_ENERGY_FAVORITES]
+    favorites = set(raw_favs if "favorites" in cfg else device_ids[:MAX_ENERGY_FAVORITES])
+    devices = []
+    for entity_id in device_ids:
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            obj = _apply_cumulative_delta(obj, hass, period_stats, period)
+            obj["favorite"] = entity_id in favorites
+            devices.append(obj)
+
+    grid_power_id = cfg.get("grid_power") or (ha_sources["grid_power"][0] if ha_sources["grid_power"] else None)
+    solar_power_id = cfg.get("solar_power") or (ha_sources["solar_power"][0] if ha_sources["solar_power"] else None)
+
+    grid_w = _float_state(hass, grid_power_id)
+    solar_w = _float_state(hass, solar_power_id)
+    if grid_w is not None and solar_w is not None:
+        home_w: float | None = max(0.0, round(grid_w + solar_w, 1))
+    elif grid_w is not None:
+        home_w = max(0.0, round(grid_w, 1))
+    else:
+        home_w = None
+
+    grid_kwh = _sum_change(period_stats, grid_from_ids)
+    return_kwh = _sum_change(period_stats, grid_to_ids)
+    solar_kwh = _sum_change(period_stats, solar_ids)
+    gas_m3 = _sum_change(period_stats, gas_ids)
+    water_m3 = _sum_change(period_stats, water_ids)
+
+    # If a configured HA source exists but had 0 change during the period (e.g. solar at night), report 0.0.
+    if grid_to_ids and return_kwh is None and period_stats:
+        return_kwh = 0.0
+    if solar_ids and solar_kwh is None and period_stats:
+        solar_kwh = 0.0
+
+    # Fall back to direct state only when recorder is unavailable (e.g. tests or non-cumulative helper).
+    if grid_kwh is None and cfg.get("grid_today") and not _is_cumulative_sensor(hass, cfg["grid_today"]):
+        grid_kwh = _float_state(hass, cfg["grid_today"])
+    if return_kwh is None and cfg.get("return_today") and not _is_cumulative_sensor(hass, cfg["return_today"]):
+        return_kwh = _float_state(hass, cfg["return_today"])
+    if solar_kwh is None and cfg.get("solar_today") and not _is_cumulative_sensor(hass, cfg["solar_today"]):
+        solar_kwh = _float_state(hass, cfg["solar_today"])
+    if gas_m3 is None and cfg.get("gas_today") and not _is_cumulative_sensor(hass, cfg["gas_today"]):
+        gas_m3 = _float_state(hass, cfg["gas_today"])
+    if water_m3 is None and cfg.get("water_today") and not _is_cumulative_sensor(hass, cfg["water_today"]):
+        water_m3 = _float_state(hass, cfg["water_today"])
+
+    cost_pos = _sum_change(period_stats, cost_ids, allow_negative=True)
+    comp_val = _sum_change(period_stats, comp_ids, allow_negative=True) if comp_ids else None
+    if cost_pos is not None:
+        cost_eur: float | None = round(cost_pos - (comp_val or 0.0), 2)
+    elif cfg.get("cost_today") and not _is_cumulative_sensor(hass, cfg["cost_today"]):
+        cost_eur = _float_state(hass, cfg["cost_today"])
+    else:
+        cost_eur = None
+
+    solar_to_grid_kwh: float | None = None
+    solar_to_home_kwh: float | None = None
+    home_kwh: float | None = None
+    if grid_kwh is not None or solar_kwh is not None:
+        g_in = grid_kwh or 0.0
+        g_out = return_kwh or 0.0
+        s_tot = solar_kwh or 0.0
+        s_to_grid = min(s_tot, g_out)
+        s_to_home = max(0.0, s_tot - s_to_grid)
+        solar_to_grid_kwh = round(s_to_grid, 2)
+        solar_to_home_kwh = round(s_to_home, 2)
+        home_kwh = round(max(0.0, g_in + s_to_home), 2)
+
+    low_carbon_kwh = _compute_low_carbon_kwh(hass, period_stats, grid_from_ids, fossil_id)
+
+    flow = {
+        "period": period,
+        "grid_w": round(grid_w, 1) if grid_w is not None else None,
+        "solar_w": round(solar_w, 1) if solar_w is not None else None,
+        "home_w": home_w,
+        "grid_kwh": round(grid_kwh, 2) if grid_kwh is not None else None,
+        "return_kwh": round(return_kwh, 2) if return_kwh is not None else None,
+        "solar_kwh": round(solar_kwh, 2) if solar_kwh is not None else None,
+        "solar_to_home_kwh": solar_to_home_kwh,
+        "solar_to_grid_kwh": solar_to_grid_kwh,
+        "home_kwh": home_kwh,
+        "low_carbon_kwh": low_carbon_kwh,
+        "gas_m3": round(gas_m3, 2) if gas_m3 is not None else None,
+        "water_m3": round(water_m3, 2) if water_m3 is not None else None,
+        "cost_eur": cost_eur,
+    }
+    return {
+        "layout": layout,
+        "circles": circles,
+        "stats": stats,
+        "devices": devices,
+        "flow": flow,
+    }
+
+
+def _build_energy_sync(hass: Any, entities: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    """Synchronous energy projection fallback without recorder statistics."""
     cfg = profile.get("energy") or {}
     layout = cfg.get("layout", "auto")
     if layout not in ENERGY_LAYOUTS:
@@ -392,9 +914,10 @@ def _build_energy(hass: Any, entities: Any, profile: dict[str, Any]) -> dict[str
         if obj:
             stats.append(obj)
 
+    sync_devices = list(cfg.get("devices") or [])[:MAX_ENERGY_DEVICES]
     favorites = set((cfg.get("favorites") or [])[:MAX_ENERGY_FAVORITES])
     devices = []
-    for entity_id in (cfg.get("devices") or [])[:MAX_ENERGY_DEVICES]:
+    for entity_id in sync_devices:
         obj = _serialize_entity(hass, entities, entity_id)
         if obj:
             obj["favorite"] = entity_id in favorites
@@ -409,22 +932,27 @@ def _build_energy(hass: Any, entities: Any, profile: dict[str, Any]) -> dict[str
     else:
         home_w = None
 
-    flow = {
-        "grid_w": round(grid_w, 1) if grid_w is not None else None,
-        "solar_w": round(solar_w, 1) if solar_w is not None else None,
-        "home_w": home_w,
-        "grid_kwh": _float_state(hass, cfg.get("grid_today")),
-        "solar_kwh": _float_state(hass, cfg.get("solar_today")),
-        "return_kwh": _float_state(hass, cfg.get("return_today")),
-        "cost_eur": _float_state(hass, cfg.get("cost_today")),
-        "gas_m3": _float_state(hass, cfg.get("gas_today")),
-    }
     return {
         "layout": layout,
         "circles": circles,
         "stats": stats,
         "devices": devices,
-        "flow": flow,
+        "flow": {
+            "period": "day",
+            "grid_w": round(grid_w, 1) if grid_w is not None else None,
+            "solar_w": round(solar_w, 1) if solar_w is not None else None,
+            "home_w": home_w,
+            "grid_kwh": _float_state(hass, cfg.get("grid_today")),
+            "return_kwh": _float_state(hass, cfg.get("return_today")),
+            "solar_kwh": _float_state(hass, cfg.get("solar_today")),
+            "solar_to_home_kwh": None,
+            "solar_to_grid_kwh": None,
+            "home_kwh": None,
+            "low_carbon_kwh": None,
+            "gas_m3": _float_state(hass, cfg.get("gas_today")),
+            "water_m3": _float_state(hass, cfg.get("water_today")),
+            "cost_eur": _float_state(hass, cfg.get("cost_today")),
+        },
     }
 
 
@@ -498,8 +1026,8 @@ def validate_scoped_action(
     return None
 
 
-def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Project a display profile's area entities, widgets, scenes, media player, and energy."""
+def _project_room(hass: Any, profile: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Project a display profile's area entities, widgets, scenes, and media player."""
     entities = entity_registry.async_get(hass)
     devices = device_registry.async_get(hass)
     areas = area_registry.async_get(hass)
@@ -517,7 +1045,6 @@ def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
         "lights": [],
         "switches": [],
         "devices": [],
-        "energy": _build_energy(hass, entities, profile),
     }
     used: set[str] = set()
     if media_obj:
@@ -544,7 +1071,6 @@ def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
         if obj:
             candidates.append((domain, obj))
 
-    # Sort available entities first, then alphabetically by friendly name.
     candidates.sort(key=lambda pair: (pair[1]["state"] is None, pair[1]["name"].lower(), pair[1]["id"]))
     for domain, obj in candidates:
         if len(used) >= MAX_ENTITIES:
@@ -560,4 +1086,31 @@ def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
         result[group].append(obj)
         used.add(obj["id"])
 
+    return entities, result
+
+
+async def async_build_dashboard(
+    hass: Any,
+    profile: dict[str, Any],
+    period: str = "day",
+    stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] | None = None,
+    now_local: datetime | None = None,
+) -> dict[str, Any]:
+    """Project room entities plus HA Recorder-backed energy distribution and circles."""
+    entities, result = _project_room(hass, profile)
+    result["energy"] = await _async_build_energy(
+        hass,
+        entities,
+        profile,
+        period=period if period in ENERGY_PERIODS else "day",
+        stat_cache=stat_cache,
+        now_local=now_local,
+    )
+    return result
+
+
+def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    """Synchronous dashboard projection helper (without recorder statistics)."""
+    entities, result = _project_room(hass, profile)
+    result["energy"] = _build_energy_sync(hass, entities, profile)
     return result

@@ -235,11 +235,6 @@ class OptionsFlow(config_entries.OptionsFlow):
                         "favorites": favorites[:MAX_ENERGY_FAVORITES],
                         "grid_power": user_input.get("grid_power") or None,
                         "solar_power": user_input.get("solar_power") or None,
-                        "grid_today": user_input.get("grid_today") or None,
-                        "solar_today": user_input.get("solar_today") or None,
-                        "return_today": user_input.get("return_today") or None,
-                        "cost_today": user_input.get("cost_today") or None,
-                        "gas_today": user_input.get("gas_today") or None,
                     },
                 }
                 bridge.save(profiles)
@@ -281,11 +276,6 @@ class OptionsFlow(config_entries.OptionsFlow):
                 opt("favorites", []): sensor_multi,
                 opt("grid_power"): sensor_single,
                 opt("solar_power"): sensor_single,
-                opt("grid_today"): sensor_single,
-                opt("solar_today"): sensor_single,
-                opt("return_today"): sensor_single,
-                opt("cost_today"): sensor_single,
-                opt("gas_today"): sensor_single,
             }
         )
         return self.async_show_form(step_id="energy_config", data_schema=schema, errors=errors)

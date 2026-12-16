@@ -40,20 +40,15 @@
       },
       "energy_config": {
         "title": "Configure energy for display",
-        "description": "Choose 2 to 6 ambient circles and their layout, plus individual meters and 2 favorites (also switchable from the display).",
+        "description": "Energy distribution (grid, solar, gas, water, low-carbon, cost) is read automatically from Home Assistant's Energy Dashboard. Cumulative sensors in circles automatically show today's usage; power sensors (W) show live values.",
         "data": {
-          "circles": "Ambient circles (2 to 6 sensors, in order)",
+          "circles": "Ambient circles (2 to 6 sensors, in order — e.g. gas, power, heater, water)",
           "layout": "Circle layout",
-          "stats": "Extra daily stats below circles (max 4)",
-          "devices": "Individual energy meters on Energy page (max 8)",
-          "favorites": "2 favorite meters on ambient screen",
-          "grid_power": "Flow diagram: live grid power (W, e.g. P1 meter)",
-          "solar_power": "Flow diagram: live solar production (W)",
-          "grid_today": "Daily grid import (kWh)",
-          "solar_today": "Daily solar production (kWh)",
-          "return_today": "Daily grid export (kWh)",
-          "cost_today": "Cost today (€)",
-          "gas_today": "Gas today (m³)"
+          "stats": "Extra daily stats below circles (optional, max 4)",
+          "devices": "Individual meters / appliances (optional, max 8 — defaults to HA Energy devices)",
+          "favorites": "2 favorite appliances on ambient screen",
+          "grid_power": "Live grid power for 'Now' view (optional, W)",
+          "solar_power": "Live solar production for 'Now' view (optional, W)"
         }
       },
       "remove": {

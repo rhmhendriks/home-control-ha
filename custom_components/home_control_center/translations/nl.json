@@ -40,20 +40,15 @@
       },
       "energy_config": {
         "title": "Energie voor scherm instellen",
-        "description": "Kies 2 tot 6 hoofdcirkels en layout voor het rustscherm, plus de verbruikers en 2 favorieten (die je ook direct op het scherm kunt wisselen).",
+        "description": "De Energieverdeling (net, zon, gas, water, koolstofarm, kosten) wordt automatisch uit het Home Assistant Energie-dashboard gehaald. Cumulatieve sensoren in cirkels tonen automatisch het verbruik van vandaag; vermogenssensoren (W) tonen actueel (Nu).",
         "data": {
-          "circles": "Hoofdcirkels op rustscherm (2 tot 6 sensoren, in volgorde)",
+          "circles": "Hoofdcirkels op rustscherm (2 tot 6 sensoren, bijv. gas, stroom, verwarmer, water)",
           "layout": "Indeling van de cirkels",
-          "stats": "Extra dagwaarden onder cirkels (max. 4 sensoren)",
-          "devices": "Individuele verbruikers op Energie-pagina (max. 8)",
+          "stats": "Extra dagwaarden onder cirkels (optioneel, max. 4)",
+          "devices": "Verbruikers op Energie-pagina (optioneel, max. 8 — anders automatisch uit HA Energie)",
           "favorites": "2 favoriete apparaten op rustscherm",
-          "grid_power": "Stroomdiagram: actueel netvermogen (W, bijv. P1 meter)",
-          "solar_power": "Stroomdiagram: actuele zonne-opwek (W)",
-          "grid_today": "Dagverbruik / netafname vandaag (kWh)",
-          "solar_today": "Zonne-opwek vandaag (kWh)",
-          "return_today": "Teruglevering vandaag (kWh)",
-          "cost_today": "Kosten vandaag (€)",
-          "gas_today": "Gasverbruik vandaag (m³)"
+          "grid_power": "Actueel netvermogen voor 'Nu'-weergave (optioneel, W)",
+          "solar_power": "Actuele zonne-opwek voor 'Nu'-weergave (optioneel, W)"
         }
       },
       "remove": {

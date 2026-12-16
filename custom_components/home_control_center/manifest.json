@@ -1,9 +1,10 @@
 {
   "domain": "home_control_center",
   "name": "Home Control Center",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "config_flow": true,
   "dependencies": ["http"],
+  "after_dependencies": ["recorder", "energy"],
   "requirements": [],
   "codeowners": ["@rhmhendriks"],
   "documentation": "https://github.com/rhmhendriks/home-control-ha",

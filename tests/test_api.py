@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import importlib.util
 from pathlib import Path
 import sys
@@ -291,6 +293,195 @@ class DashboardAndActionTests(unittest.TestCase):
         self.assertEqual(updated2["energy"]["favorites"], ["sensor.plug_3"])
         # Unknown sensor must be rejected.
         self.assertIsNone(api.toggle_energy_favorite(profile, "sensor.unknown"))
+
+    def test_async_energy_dashboard_and_recorder_statistics(self) -> None:
+        """Verify HA Energy auto-discovery, today circle deltas, low-carbon math, and periods."""
+        # Register cumulative + live sensors (no hardcoded IDs in integration).
+        for eid in (
+            "sensor.grid_import",
+            "sensor.grid_export",
+            "sensor.grid_cost",
+            "sensor.grid_comp",
+            "sensor.solar_yield",
+            "sensor.gas_total",
+            "sensor.gas_cost",
+            "sensor.water_total",
+            "sensor.p1_live_w",
+            "sensor.heater_live_w",
+            "sensor.device_a_kwh",
+            "sensor.grid_fossil_fuel_percentage",
+        ):
+            self.hass.entity_registry.entities[eid] = FakeEntityEntry(eid)
+
+        self.hass.states.entities["sensor.grid_import"] = FakeState(
+            "sensor.grid_import", "33389.18", "Net totaal",
+            {"unit_of_measurement": "kWh", "state_class": "total_increasing"},
+        )
+        self.hass.states.entities["sensor.grid_export"] = FakeState(
+            "sensor.grid_export", "4200.0", "Teruglevering totaal",
+            {"unit_of_measurement": "kWh", "state_class": "total_increasing"},
+        )
+        self.hass.states.entities["sensor.solar_yield"] = FakeState(
+            "sensor.solar_yield", "unavailable", "Zon totaal",
+            {"unit_of_measurement": "kWh", "state_class": "total_increasing"},
+        )
+        self.hass.states.entities["sensor.gas_total"] = FakeState(
+            "sensor.gas_total", "10866.19", "Gas",
+            {"unit_of_measurement": "m³", "state_class": "total_increasing"},
+        )
+        self.hass.states.entities["sensor.water_total"] = FakeState(
+            "sensor.water_total", "unavailable", "Water",
+            {"unit_of_measurement": "m³", "state_class": "total_increasing"},
+        )
+        self.hass.states.entities["sensor.p1_live_w"] = FakeState(
+            "sensor.p1_live_w", "642", "Stroom",
+            {"unit_of_measurement": "W", "state_class": "measurement"},
+        )
+        self.hass.states.entities["sensor.heater_live_w"] = FakeState(
+            "sensor.heater_live_w", "1450", "Verwarmer",
+            {"unit_of_measurement": "W", "state_class": "measurement"},
+        )
+        self.hass.states.entities["sensor.device_a_kwh"] = FakeState(
+            "sensor.device_a_kwh", "995.4", "Warmtepomp",
+            {"unit_of_measurement": "kWh", "state_class": "total_increasing"},
+        )
+        self.hass.states.entities["sensor.grid_fossil_fuel_percentage"] = FakeState(
+            "sensor.grid_fossil_fuel_percentage", "40.0", "Fossiel %",
+            {"unit_of_measurement": "%", "state_class": "measurement"},
+        )
+
+        # Stub HA Energy Manager + Recorder Statistics modules.
+        energy_mod = types.ModuleType("homeassistant.components.energy")
+        energy_data = types.ModuleType("homeassistant.components.energy.data")
+
+        class _FakeManager:
+            data = {
+                "energy_sources": [
+                    {
+                        "type": "grid",
+                        "stat_energy_from": "sensor.grid_import",
+                        "stat_energy_to": "sensor.grid_export",
+                        "stat_cost": "sensor.grid_cost",
+                        "stat_compensation": "sensor.grid_comp",
+                    },
+                    {"type": "solar", "stat_energy_from": "sensor.solar_yield"},
+                    {"type": "gas", "stat_energy_from": "sensor.gas_total", "stat_cost": "sensor.gas_cost"},
+                ],
+                "device_consumption": [{"stat_consumption": "sensor.device_a_kwh"}],
+            }
+
+        async def _fake_get_manager(_hass):
+            return _FakeManager()
+
+        energy_data.async_get_manager = _fake_get_manager
+
+        recorder_mod = types.ModuleType("homeassistant.components.recorder")
+        recorder_stats = types.ModuleType("homeassistant.components.recorder.statistics")
+        calls = []
+
+        class _FakeRecorder:
+            async def async_add_executor_job(self, func, *args):
+                return func(*args)
+
+        def _fake_stats(_hass, start_utc, end_utc, stat_ids, stat_period, _units, _types):
+            calls.append((stat_period, int(start_utc.timestamp())))
+            sample = {
+                "sensor.grid_import": [
+                    {"start": 1000, "change": 6.0},
+                    {"start": 2000, "change": 5.6},
+                ],
+                "sensor.grid_export": [{"start": 1000, "change": 1.0}],
+                "sensor.solar_yield": [{"start": 1000, "change": 3.0}],
+                "sensor.gas_total": [{"start": 1000, "change": 0.594}],
+                "sensor.grid_cost": [{"start": 1000, "change": 3.10}],
+                "sensor.gas_cost": [{"start": 1000, "change": 0.85}],
+                "sensor.grid_comp": [{"start": 1000, "change": 0.25}],
+                "sensor.device_a_kwh": [{"start": 1000, "change": 4.2}],
+                "sensor.grid_fossil_fuel_percentage": [
+                    {"start": 1000, "mean": 30.0},  # 70% low-carbon -> 4.2 kWh
+                    {"start": 2000, "mean": 40.0},  # 60% low-carbon -> 3.36 kWh -> total 7.56 kWh
+                ],
+            }
+            return {k: v for k, v in sample.items() if k in stat_ids}
+
+        recorder_mod.get_instance = lambda _hass: _FakeRecorder()
+        recorder_stats.statistics_during_period = _fake_stats
+
+        sys.modules["homeassistant.components.energy"] = energy_mod
+        sys.modules["homeassistant.components.energy.data"] = energy_data
+        sys.modules["homeassistant.components.recorder"] = recorder_mod
+        sys.modules["homeassistant.components.recorder.statistics"] = recorder_stats
+        try:
+            profile = {
+                **self.profile,
+                "energy": {
+                    "layout": "grid_2",
+                    "circles": [
+                        "sensor.gas_total",
+                        "sensor.p1_live_w",
+                        "sensor.heater_live_w",
+                        "sensor.water_total",
+                    ],
+                    "grid_power": "sensor.p1_live_w",
+                },
+            }
+            cache: dict = {}
+            now = datetime(2026, 12, 16, 16, 30, tzinfo=timezone.utc)
+            dash = asyncio.run(
+                api.async_build_dashboard(self.hass, profile, period="day", stat_cache=cache, now_local=now)
+            )
+            energy = dash["energy"]
+            circles = {c["id"]: c for c in energy["circles"]}
+            # Cumulative gas shows today's delta instead of lifetime 10866.19 m³
+            self.assertEqual(circles["sensor.gas_total"]["state"], "0.59")
+            self.assertEqual(circles["sensor.gas_total"]["scope"], "day")
+            # Live power stays live
+            self.assertEqual(circles["sensor.p1_live_w"]["state"], "642")
+            self.assertEqual(circles["sensor.p1_live_w"]["scope"], "live")
+            self.assertEqual(circles["sensor.heater_live_w"]["state"], "1450")
+            # Unavailable water sensor with no stats stays None
+            self.assertIsNone(circles["sensor.water_total"]["state"])
+
+            # HA Energy device_consumption auto-discovered & delta applied
+            self.assertEqual(len(energy["devices"]), 1)
+            self.assertEqual(energy["devices"][0]["id"], "sensor.device_a_kwh")
+            self.assertEqual(energy["devices"][0]["state"], "4.20")
+            self.assertTrue(energy["devices"][0]["favorite"])
+
+            # Flow diagram numbers match HA Energy Dashboard
+            flow = energy["flow"]
+            self.assertEqual(flow["period"], "day")
+            self.assertEqual(flow["grid_kwh"], 11.6)
+            self.assertEqual(flow["return_kwh"], 1.0)
+            self.assertEqual(flow["solar_kwh"], 3.0)
+            self.assertEqual(flow["solar_to_grid_kwh"], 1.0)
+            self.assertEqual(flow["solar_to_home_kwh"], 2.0)
+            self.assertEqual(flow["home_kwh"], 13.6)
+            self.assertEqual(flow["low_carbon_kwh"], 7.56)
+            self.assertEqual(flow["gas_m3"], 0.59)
+            self.assertEqual(flow["cost_eur"], 3.7)
+
+            # Second poll hits 30s TTL cache (no extra recorder query)
+            call_count_before = len(calls)
+            asyncio.run(
+                api.async_build_dashboard(self.hass, profile, period="day", stat_cache=cache, now_local=now)
+            )
+            self.assertEqual(len(calls), call_count_before)
+
+            # Switching to month uses 'day' granularity
+            dash_month = asyncio.run(
+                api.async_build_dashboard(self.hass, profile, period="month", stat_cache=cache, now_local=now)
+            )
+            self.assertEqual(dash_month["energy"]["flow"]["period"], "month")
+            self.assertIn("day", [c[0] for c in calls])
+        finally:
+            for mod_name in (
+                "homeassistant.components.energy",
+                "homeassistant.components.energy.data",
+                "homeassistant.components.recorder",
+                "homeassistant.components.recorder.statistics",
+            ):
+                sys.modules.pop(mod_name, None)
 
 
 if __name__ == "__main__":
