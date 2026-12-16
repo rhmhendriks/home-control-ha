@@ -547,6 +547,48 @@ class DashboardAndActionTests(unittest.TestCase):
         removed = media_mod.toggle_radio_favorite(updated, "media-source://radio_browser/abc")
         self.assertEqual(removed["radio_favorites"], [])
 
+        # Spotify URI normalization + Spotify Connect select_source & art key registration
+        self.assertEqual(
+            media_mod._normalize_spotify_uri("spotify://entry123/spotify:playlist:abc123"),
+            "spotify:playlist:abc123",
+        )
+        art_urls: dict[str, str] = {}
+        key = media_mod.register_art(art_urls, "https://example.com/cover.jpg")
+        self.assertIsNotNone(key)
+        self.assertEqual(art_urls[key], "https://example.com/cover.jpg")
+
+        # Verify Spotify Connect playback selects source and calls play_media with clean URI
+        self.hass.entity_registry.entities["media_player.spotify_user"] = FakeEntityEntry("media_player.spotify_user")
+        self.hass.states.entities["media_player.spotify_user"] = FakeState(
+            "media_player.spotify_user", "idle", "Spotify", {"source_list": ["Soundbar", "Laptop"]}
+        )
+        service_calls = []
+
+        class _FakeServices:
+            def has_service(self, _d, _s):
+                return False
+
+            async def async_call(self, domain, service, data, blocking=False):
+                service_calls.append((domain, service, data))
+
+        self.hass.services = _FakeServices()
+        ok, err = asyncio.run(
+            media_mod.async_play_media(
+                self.hass,
+                self.hass.entity_registry,
+                "media_player.soundbar",
+                "spotify://entry123/spotify:playlist:xyz",
+                "playlist",
+            )
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(service_calls[0], ("media_player", "select_source", {"entity_id": "media_player.spotify_user", "source": "Soundbar"}))
+        self.assertEqual(
+            service_calls[1],
+            ("media_player", "play_media", {"entity_id": "media_player.spotify_user", "media_content_id": "spotify:playlist:xyz", "media_content_type": "playlist"}),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

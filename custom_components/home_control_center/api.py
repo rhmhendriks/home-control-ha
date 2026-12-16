@@ -16,9 +16,12 @@ from homeassistant.helpers import area_registry, device_registry, entity_registr
 
 from .media import (
     ALLOWED_MEDIA_ACTIONS,
+    RADIO_COUNTRIES,
+    async_get_cover_art_rgb565,
     async_get_media_catalog,
     async_play_media,
     build_media_summary,
+    register_art,
     toggle_radio_favorite,
 )
 from .security import Pairing, digest
@@ -77,6 +80,8 @@ class Bridge:
         self.pairing = Pairing()
         self.stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
         self.radio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self.art_urls: dict[str, str] = {}
+        self.art_cache: dict[str, tuple[float, bytes]] = {}
         self.active = True
 
     @property
@@ -104,7 +109,14 @@ class Bridge:
 
     def register(self) -> None:
         """Register HTTP views once on the Home Assistant HTTP server."""
-        for view_cls in (SessionView, ClaimView, DashboardView, MediaCatalogView, ActionView):
+        for view_cls in (
+            SessionView,
+            ClaimView,
+            DashboardView,
+            MediaCatalogView,
+            MediaArtView,
+            ActionView,
+        ):
             self.hass.http.register_view(view_cls(self.hass))
 
 
@@ -198,13 +210,17 @@ class DashboardView(BaseView):
         raw_period = request.query.get("period", "day") if hasattr(request, "query") else "day"
         period = raw_period if raw_period in ENERGY_PERIODS else "day"
         payload = await async_build_dashboard(
-            self.hass, profile, period=period, stat_cache=bridge.stat_cache
+            self.hass,
+            profile,
+            period=period,
+            stat_cache=bridge.stat_cache,
+            art_urls=bridge.art_urls,
         )
         return json_no_store(payload)
 
 
 class MediaCatalogView(BaseView):
-    """Return playable Radio Browser stations (favorites/all) or Spotify playlists."""
+    """Return playable Radio Browser stations (by country/favorites) or Spotify playlists."""
 
     url = "/api/home_control_center/media/catalog"
     name = "api:home_control_center:media:catalog"
@@ -222,11 +238,48 @@ class MediaCatalogView(BaseView):
         filt = request.query.get("filter", "all") if hasattr(request, "query") else "all"
         if filt not in ("all", "favorites"):
             filt = "all"
+        raw_country = request.query.get("country", "NL") if hasattr(request, "query") else "NL"
+        country = raw_country.upper() if raw_country and raw_country.upper() in RADIO_COUNTRIES else "NL"
         entities = entity_registry.async_get(self.hass)
         payload = await async_get_media_catalog(
-            self.hass, entities, profile, source, filt, bridge.radio_cache
+            self.hass,
+            entities,
+            profile,
+            source,
+            filt,
+            bridge.radio_cache,
+            country=country,
+            art_urls=bridge.art_urls,
         )
         return json_no_store(payload)
+
+
+class MediaArtView(BaseView):
+    """Serve pre-scaled 80x80 RGB565 cover art thumbnails for the display's PSRAM art cache."""
+
+    url = "/api/home_control_center/media/art"
+    name = "api:home_control_center:media:art"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Return raw 12800-byte RGB565 cover art or HTTP 204 if unavailable."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        key = request.query.get("key", "") if hasattr(request, "query") else ""
+        if not key or len(key) > 32 or not key.isalnum():
+            return web.Response(status=204)
+        rgb565 = await async_get_cover_art_rgb565(
+            self.hass, key, bridge.art_urls, bridge.art_cache
+        )
+        if not rgb565:
+            return web.Response(status=204)
+        return web.Response(
+            body=rgb565,
+            status=200,
+            content_type="application/octet-stream",
+            headers={"Cache-Control": "private, max-age=600"},
+        )
 
 
 class ActionView(BaseView):
@@ -275,11 +328,14 @@ class ActionView(BaseView):
             media_id = data.get("media_id")
             if not isinstance(media_id, str) or not media_id or len(media_id) > 192:
                 return json_no_store({"error": "invalid_request"}, 400)
+            art_key = data.get("art") if isinstance(data.get("art"), str) else None
+            art_ref = bridge.art_urls.get(art_key) if art_key else None
             updated = toggle_radio_favorite(
                 profile,
                 media_id,
                 data.get("name") if isinstance(data.get("name"), str) else None,
                 data.get("media_type") if isinstance(data.get("media_type"), str) else None,
+                art_ref=art_ref,
             )
             profiles = dict(bridge.profiles)
             profiles[profile_id] = updated
@@ -293,14 +349,18 @@ class ActionView(BaseView):
                 return json_no_store({"error": "invalid_request"}, 400)
             entities = entity_registry.async_get(self.hass)
             try:
-                ok = await async_play_media(self.hass, entities, entity_id, media_id, media_type)
-            except Exception:  # noqa: BLE001
+                ok, err_msg = await async_play_media(self.hass, entities, entity_id, media_id, media_type)
+            except Exception as exc:  # noqa: BLE001
                 _LOGGER.exception("Failed playing media %s on %s", media_id, entity_id)
-                return json_no_store({"error": "service_failed"}, 502)
+                return json_no_store({"error": "service_failed", "message": str(exc)[:120]}, 502)
             if not ok:
-                return json_no_store({"error": "forbidden"}, 403)
+                return json_no_store({"error": "playback_unavailable", "message": err_msg or "Kan niet afspelen"}, 400)
             payload = await async_build_dashboard(
-                self.hass, profile, period=period, stat_cache=bridge.stat_cache
+                self.hass,
+                profile,
+                period=period,
+                stat_cache=bridge.stat_cache,
+                art_urls=bridge.art_urls,
             )
             return json_no_store(payload)
 
@@ -1311,7 +1371,11 @@ def validate_scoped_action(
     return None
 
 
-def _project_room(hass: Any, profile: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+def _project_room(
+    hass: Any,
+    profile: dict[str, Any],
+    art_urls: dict[str, str] | None = None,
+) -> tuple[Any, dict[str, Any]]:
     """Project a display profile's area entities, widgets, scenes, and media player."""
     entities = entity_registry.async_get(hass)
     devices = device_registry.async_get(hass)
@@ -1320,12 +1384,20 @@ def _project_room(hass: Any, profile: dict[str, Any]) -> tuple[Any, dict[str, An
 
     media_id = profile.get("media_player")
     media_obj = _serialize_entity(hass, entities, media_id, include_media=True) if media_id else None
+    if media_obj and art_urls is not None:
+        st = hass.states.get(media_id)
+        pic = (st.attributes or {}).get("entity_picture") if st else None
+        if isinstance(pic, str) and pic:
+            art_ref = pic if pic.startswith(("http://", "https://")) else f"entity:{media_id}"
+            ak = register_art(art_urls, art_ref)
+            if ak:
+                media_obj["art"] = ak
 
     result: dict[str, Any] = {
         "name": profile["name"],
         "area": area.name if area else profile["area"],
         "media_player": media_obj,
-        "media": build_media_summary(hass, entities, profile),
+        "media": build_media_summary(hass, entities, profile, art_urls=art_urls),
         "widgets": [],
         "scenes": [],
         "lights": [],
@@ -1381,9 +1453,10 @@ async def async_build_dashboard(
     period: str = "day",
     stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] | None = None,
     now_local: datetime | None = None,
+    art_urls: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Project room entities plus HA Recorder-backed energy distribution and circles."""
-    entities, result = _project_room(hass, profile)
+    entities, result = _project_room(hass, profile, art_urls=art_urls)
     result["energy"] = await _async_build_energy(
         hass,
         entities,

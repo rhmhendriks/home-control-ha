@@ -1,7 +1,10 @@
-"""Generic Home Assistant media player discovery, Radio Browser, and Spotify catalog helpers."""
+"""Generic Home Assistant media player discovery, Radio Browser, Spotify, and cover art helpers."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+from io import BytesIO
 import logging
 import time
 from typing import Any
@@ -11,7 +14,12 @@ _LOGGER = logging.getLogger(__name__)
 MAX_MEDIA_PLAYERS = 16
 MAX_MEDIA_CATALOG = 24
 MAX_RADIO_FAVORITES = 24
+MAX_ART_BYTES = 2 * 1024 * 1024
+ART_SIZE = 80
 RADIO_CACHE_TTL = 600.0
+ART_CACHE_TTL = 900.0
+
+RADIO_COUNTRIES = ("NL", "BE", "DE", "GB", "US", "FR", "POPULAR")
 
 ALLOWED_MEDIA_ACTIONS = {
     "media_play_pause",
@@ -23,6 +31,103 @@ ALLOWED_MEDIA_ACTIONS = {
     "volume_set",
     "volume_mute",
 }
+
+
+def register_art(art_urls: dict[str, str] | None, ref: str | None) -> str | None:
+    """Register an image URL or entity art reference and return a short 12-char cache key."""
+    if art_urls is None or not ref or not isinstance(ref, str):
+        return None
+    clean = ref.strip()
+    if not clean:
+        return None
+    key = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+    if len(art_urls) >= 160 and key not in art_urls:
+        # Evict oldest entry (dict preserves insertion order).
+        art_urls.pop(next(iter(art_urls)))
+    art_urls[key] = clean
+    return key
+
+
+def _convert_image_to_rgb565(raw: bytes, size: int = ART_SIZE) -> bytes | None:
+    """Decode JPEG/PNG/WebP bytes, square-crop to size x size, and pack as little-endian RGB565."""
+    try:
+        from PIL import Image, ImageOps  # noqa: PLC0415
+
+        with Image.open(BytesIO(raw)) as img:
+            rgb = ImageOps.fit(img.convert("RGB"), (size, size), method=Image.Resampling.LANCZOS)
+            pixels = rgb.tobytes()
+    except Exception:  # noqa: BLE001
+        return None
+
+    out = bytearray(size * size * 2)
+    j = 0
+    for i in range(0, len(pixels), 3):
+        r = pixels[i]
+        g = pixels[i + 1]
+        b = pixels[i + 2]
+        val = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+        out[j] = val & 0xFF
+        out[j + 1] = (val >> 8) & 0xFF
+        j += 2
+    return bytes(out)
+
+
+async def async_get_cover_art_rgb565(
+    hass: Any,
+    key: str,
+    art_urls: dict[str, str],
+    art_cache: dict[str, tuple[float, bytes]],
+) -> bytes | None:
+    """Fetch and return cached 80x80 RGB565 cover art bytes for a registered art key."""
+    ref = art_urls.get(key)
+    if not ref:
+        return None
+
+    now_mono = time.monotonic()
+    if key in art_cache:
+        ts, data = art_cache[key]
+        if now_mono - ts < ART_CACHE_TTL:
+            return data
+
+    raw: bytes | None = None
+    if ref.startswith("entity:"):
+        entity_id = ref.split(":", 1)[1]
+        component = hass.data.get("entity_components", {}).get("media_player") if hasattr(hass, "data") else None
+        entity = component.get_entity(entity_id) if component and hasattr(component, "get_entity") else None
+        if entity is not None and hasattr(entity, "async_get_media_image"):
+            try:
+                img_bytes, _mime = await entity.async_get_media_image()
+                if img_bytes and len(img_bytes) <= MAX_ART_BYTES:
+                    raw = img_bytes
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Entity media image read failed for %s", entity_id, exc_info=True)
+    elif ref.startswith(("https://", "http://")):
+        try:
+            from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
+
+            session = async_get_clientsession(hass)
+            async with session.get(ref, timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.content.read(MAX_ART_BYTES + 1)
+                    if 0 < len(data) <= MAX_ART_BYTES:
+                        raw = data
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("External cover art fetch failed for %s", ref, exc_info=True)
+
+    if not raw:
+        return None
+
+    if hasattr(hass, "async_add_executor_job"):
+        rgb565 = await hass.async_add_executor_job(_convert_image_to_rgb565, raw, ART_SIZE)
+    else:
+        rgb565 = _convert_image_to_rgb565(raw, ART_SIZE)
+    if not rgb565:
+        return None
+
+    if len(art_cache) >= 64:
+        art_cache.pop(next(iter(art_cache)))
+    art_cache[key] = (now_mono, rgb565)
+    return rgb565
 
 
 def _find_spotify_entity(entities: Any) -> str | None:
@@ -37,13 +142,26 @@ def _find_spotify_entity(entities: Any) -> str | None:
     return None
 
 
+def _spotify_sources(hass: Any, spotify_id: str | None) -> list[str]:
+    """Return available Spotify Connect playback sources from the Spotify entity."""
+    if not spotify_id:
+        return []
+    st = hass.states.get(spotify_id)
+    if not st or st.state in ("unavailable", "unknown"):
+        return []
+    raw = st.attributes.get("source_list") or []
+    return [str(s) for s in raw if isinstance(s, str) and s.strip()]
+
+
 def serialize_media_player(
     hass: Any,
     entities: Any,
     entity_id: str,
     is_default: bool = False,
+    art_urls: dict[str, str] | None = None,
+    spotify_sources_lower: set[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Serialize one media_player entity into a compact display payload."""
+    """Serialize one media_player entity into a compact display payload with optional art key."""
     entry = entities.async_get(entity_id)
     if entry and (entry.disabled_by or entry.hidden_by):
         return None
@@ -69,6 +187,9 @@ def serialize_media_player(
         "unit": None,
         "muted": muted,
         "is_default": is_default,
+        "spotify_capable": bool(
+            spotify_sources_lower and str(name).lower() in spotify_sources_lower
+        ),
     }
     if isinstance(title, str) and title:
         obj["title"] = title[:96]
@@ -76,13 +197,27 @@ def serialize_media_player(
         obj["artist"] = artist[:96]
     if isinstance(volume, (int, float)) and 0.0 <= volume <= 1.0:
         obj["volume"] = int(round(volume * 100))
+
+    pic = attrs.get("entity_picture") or attrs.get("entity_picture_local")
+    if isinstance(pic, str) and pic:
+        art_ref = pic if pic.startswith(("http://", "https://")) else f"entity:{entity_id}"
+        art_key = register_art(art_urls, art_ref)
+        if art_key:
+            obj["art"] = art_key
     return obj
 
 
-def build_media_summary(hass: Any, entities: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Build compact list of available media players, active lockscreen session, and Spotify status."""
+def build_media_summary(
+    hass: Any,
+    entities: Any,
+    profile: dict[str, Any],
+    art_urls: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build compact list of available speakers (incl. Spotify Connect), active media, and Spotify status."""
     default_id = profile.get("media_player")
     spotify_id = _find_spotify_entity(entities)
+    sp_sources = _spotify_sources(hass, spotify_id)
+    sp_sources_lower = {s.lower() for s in sp_sources}
 
     spotify_ready = False
     spotify_message = "Spotify-integratie niet ingesteld in Home Assistant."
@@ -94,8 +229,9 @@ def build_media_summary(hass: Any, entities: Any, profile: dict[str, Any]) -> di
         else:
             spotify_message = "Spotify niet verbonden in HA — meld opnieuw aan bij de Spotify-integratie."
 
-    candidates: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+    candidates: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
     seen: set[str] = set()
+    seen_names_lower: set[str] = set()
 
     def _consider(eid: str) -> None:
         if eid in seen:
@@ -105,19 +241,29 @@ def build_media_summary(hass: Any, entities: Any, profile: dict[str, Any]) -> di
         if entry and (entry.disabled_by or entry.hidden_by):
             return
         is_default = eid == default_id
-        # Hide virtual unavailable Spotify source entity from speaker picker unless it is the default.
         if eid == spotify_id and not is_default:
             sp = hass.states.get(eid)
             if not sp or sp.state in ("unavailable", "unknown"):
                 return
-        obj = serialize_media_player(hass, entities, eid, is_default=is_default)
+        obj = serialize_media_player(
+            hass,
+            entities,
+            eid,
+            is_default=is_default,
+            art_urls=art_urls,
+            spotify_sources_lower=sp_sources_lower,
+        )
         if not obj:
             return
+        if eid == spotify_id:
+            obj["spotify_capable"] = True
         if obj["state"] is None and not is_default:
             return
+        seen_names_lower.add(obj["name"].lower())
         active_rank = 0 if obj["state"] in ("playing", "paused") else 1
         default_rank = 0 if is_default else 1
-        candidates.append(((default_rank, active_rank, obj["name"].lower()), obj))
+        spotify_rank = 0 if obj["spotify_capable"] else 1
+        candidates.append(((default_rank, active_rank, spotify_rank, obj["name"].lower()), obj))
 
     if default_id:
         _consider(default_id)
@@ -126,13 +272,32 @@ def build_media_summary(hass: Any, entities: Any, profile: dict[str, Any]) -> di
         if entry.entity_id.startswith("media_player."):
             _consider(entry.entity_id)
 
-    # Also check states in case a media_player has no registry entry.
     if hasattr(hass.states, "async_all"):
         try:
             for st in hass.states.async_all("media_player"):
                 _consider(st.entity_id)
         except Exception:  # noqa: BLE001
             pass
+
+    # Add Spotify Connect devices from source_list that aren't already listed as a HA media_player.
+    for src_name in sp_sources:
+        if src_name.lower() in seen_names_lower:
+            continue
+        seen_names_lower.add(src_name.lower())
+        candidates.append(
+            (
+                (1, 1, 0, src_name.lower()),
+                {
+                    "id": f"spotify_source:{src_name[:96]}",
+                    "name": src_name[:96],
+                    "state": "idle",
+                    "unit": None,
+                    "muted": False,
+                    "is_default": False,
+                    "spotify_capable": True,
+                },
+            )
+        )
 
     candidates.sort(key=lambda pair: pair[0])
     players = [obj for _, obj in candidates[:MAX_MEDIA_PLAYERS]]
@@ -154,6 +319,7 @@ def build_media_summary(hass: Any, entities: Any, profile: dict[str, Any]) -> di
         "players": players,
         "spotify_ready": spotify_ready,
         "spotify_message": spotify_message,
+        "spotify_sources": sp_sources[:8],
     }
 
 
@@ -162,6 +328,7 @@ def toggle_radio_favorite(
     media_id: str,
     name: str | None = None,
     media_type: str | None = None,
+    art_ref: str | None = None,
 ) -> dict[str, Any]:
     """Add or remove a Radio Browser station from a display profile's favorites."""
     favs = [
@@ -175,75 +342,164 @@ def toggle_radio_favorite(
     else:
         if len(favs) >= MAX_RADIO_FAVORITES:
             favs.pop(0)
-        favs.append(
-            {
-                "id": media_id[:192],
-                "name": (name or media_id)[:96],
-                "type": (media_type or "music")[:48],
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": media_id[:192],
+            "name": (name or media_id)[:96],
+            "type": (media_type or "music")[:48],
+        }
+        if art_ref:
+            entry["thumb"] = art_ref[:256]
+        favs.append(entry)
     return {**profile, "radio_favorites": favs}
 
 
 async def _async_browse_radio_browser(
     hass: Any,
+    country: str,
     radio_cache: dict[str, tuple[float, list[dict[str, Any]]]],
+    art_urls: dict[str, str] | None = None,
 ) -> tuple[bool, str, list[dict[str, Any]]]:
-    """Browse stations from Home Assistant's built-in Radio Browser media source."""
-    country = str(getattr(getattr(hass, "config", None), "country", None) or "NL").upper()
-    cache_key = f"radio:{country}"
+    """Fetch stations for a country (default NL) from Home Assistant's Radio Browser integration."""
+    code = country.upper() if country and country.upper() in RADIO_COUNTRIES else "NL"
+    cache_key = f"radio:{code}"
     now_mono = time.monotonic()
     if cache_key in radio_cache:
-        ts, items = radio_cache[cache_key]
+        ts, cached_items = radio_cache[cache_key]
         if now_mono - ts < RADIO_CACHE_TTL:
-            return True, f"Radio Browser ({country})", items
+            out = []
+            for st in cached_items:
+                item = {**st}
+                if st.get("thumb"):
+                    ak = register_art(art_urls, st["thumb"])
+                    if ak:
+                        item["art"] = ak
+                out.append(item)
+            label = "Populair" if code == "POPULAR" else f"Radio Browser ({code})"
+            return True, label, out
 
-    try:
-        from homeassistant.components import media_source  # noqa: PLC0415
-    except Exception:  # noqa: BLE001
-        return False, "Radio Browser-integratie niet beschikbaar in Home Assistant.", []
-
-    uris_to_try = [
-        f"media-source://radio_browser/country/{country}",
-        "media-source://radio_browser/popular",
-        "media-source://radio_browser",
-    ]
     stations: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_names: set[str] = set()
 
-    for uri in uris_to_try:
-        try:
-            browsed = await media_source.async_browse_media(hass, uri)
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Radio Browser browse failed for %s", uri, exc_info=True)
-            continue
-        children = getattr(browsed, "children", None) or []
-        for child in children:
-            if not getattr(child, "can_play", False):
-                continue
-            cid = str(getattr(child, "media_content_id", "") or "")
-            title = str(getattr(child, "title", "") or "").strip()
-            ctype = str(getattr(child, "media_content_type", "") or "music")
-            if not cid or not title or cid in seen_ids or title.lower() in seen_names:
-                continue
-            seen_ids.add(cid)
-            seen_names.add(title.lower())
-            stations.append({"id": cid[:192], "name": title[:96], "type": ctype[:48]})
-            if len(stations) >= 40:
+    # Path 1: Direct HA Radio Browser integration client (entry.runtime_data), fast & exact country filtering.
+    try:
+        entries = (
+            hass.config_entries.async_entries("radio_browser")
+            if hasattr(hass, "config_entries") and hasattr(hass.config_entries, "async_entries")
+            else []
+        )
+        radios_client = None
+        for entry in entries:
+            rd = getattr(entry, "runtime_data", None)
+            if rd is not None and hasattr(rd, "stations"):
+                radios_client = rd
                 break
-        if stations:
-            break
+        if radios_client is None and hasattr(hass, "data"):
+            rb_data = hass.data.get("radio_browser")
+            if hasattr(rb_data, "stations"):
+                radios_client = rb_data
+            elif isinstance(rb_data, dict):
+                for val in rb_data.values():
+                    if hasattr(val, "stations"):
+                        radios_client = val
+                        break
+
+        if radios_client is not None:
+            from radios import Order  # noqa: PLC0415
+
+            kwargs: dict[str, Any] = {
+                "hide_broken": True,
+                "order": Order.VOTES,
+                "reverse": True,
+                "limit": 50,
+            }
+            if code != "POPULAR":
+                kwargs["country_code"] = code
+            raw_stations = await radios_client.stations(**kwargs)
+            for st in raw_stations or []:
+                uuid = str(getattr(st, "uuid", "") or "")
+                title = str(getattr(st, "name", "") or "").strip()
+                if not uuid or not title or title.lower() in seen_names:
+                    continue
+                cid = f"media-source://radio_browser/{uuid}"
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                seen_names.add(title.lower())
+                thumb = str(getattr(st, "favicon", "") or "").strip()
+                entry_obj: dict[str, Any] = {
+                    "id": cid[:192],
+                    "name": title[:96],
+                    "type": "music",
+                    "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
+                }
+                if entry_obj["thumb"]:
+                    ak = register_art(art_urls, entry_obj["thumb"])
+                    if ak:
+                        entry_obj["art"] = ak
+                stations.append(entry_obj)
+                if len(stations) >= 32:
+                    break
+    except Exception:  # noqa: BLE001
+        _LOGGER.warning("Direct Radio Browser client query failed for %s; falling back to media_source", code, exc_info=True)
+
+    # Path 2: Fallback via HA media_source.async_browse_media (browsing /country first to discover exact URI).
+    if not stations:
+        try:
+            from homeassistant.components import media_source  # noqa: PLC0415
+
+            target_uri = "media-source://radio_browser/popular"
+            if code != "POPULAR":
+                country_root = await media_source.async_browse_media(
+                    hass, "media-source://radio_browser/country"
+                )
+                for child in getattr(country_root, "children", None) or []:
+                    cid = str(getattr(child, "media_content_id", "") or "")
+                    if cid.upper().endswith(f"/{code}"):
+                        target_uri = cid
+                        break
+            browsed = await media_source.async_browse_media(hass, target_uri)
+            for child in getattr(browsed, "children", None) or []:
+                if not getattr(child, "can_play", False):
+                    continue
+                cid = str(getattr(child, "media_content_id", "") or "")
+                title = str(getattr(child, "title", "") or "").strip()
+                ctype = str(getattr(child, "media_content_type", "") or "music")
+                thumb = str(getattr(child, "thumbnail", "") or "").strip()
+                if not cid or not title or cid in seen_ids or title.lower() in seen_names:
+                    continue
+                seen_ids.add(cid)
+                seen_names.add(title.lower())
+                entry_obj = {
+                    "id": cid[:192],
+                    "name": title[:96],
+                    "type": ctype[:48],
+                    "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
+                }
+                if entry_obj["thumb"]:
+                    ak = register_art(art_urls, entry_obj["thumb"])
+                    if ak:
+                        entry_obj["art"] = ak
+                stations.append(entry_obj)
+                if len(stations) >= 32:
+                    break
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Radio Browser media_source browse failed for %s", code, exc_info=True)
 
     if not stations:
-        return False, "Geen zenders ontvangen van Radio Browser in Home Assistant.", []
+        return False, f"Kon geen zenders ophalen voor {code} via Radio Browser.", []
 
     radio_cache[cache_key] = (now_mono, stations)
-    return True, f"Radio Browser ({country})", stations
+    label = "Populair" if code == "POPULAR" else f"Radio Browser ({code})"
+    return True, label, stations
 
 
-async def _async_browse_spotify(hass: Any, entities: Any) -> tuple[bool, str, list[dict[str, Any]]]:
-    """Browse user playlists from Home Assistant's Spotify integration."""
+async def _async_browse_spotify(
+    hass: Any,
+    entities: Any,
+    art_urls: dict[str, str] | None = None,
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Browse user playlists from Home Assistant's Spotify integration including cover art."""
     spotify_id = _find_spotify_entity(entities)
     if not spotify_id:
         return False, "Spotify-integratie niet ingesteld in Home Assistant.", []
@@ -279,10 +535,21 @@ async def _async_browse_spotify(hass: Any, entities: Any) -> tuple[bool, str, li
             cid = str(getattr(child, "media_content_id", "") or "")
             title = str(getattr(child, "title", "") or "").strip()
             ctype = str(getattr(child, "media_content_type", "") or "playlist")
+            thumb = str(getattr(child, "thumbnail", "") or "").strip()
             if not cid or not title or cid in seen:
                 continue
             seen.add(cid)
-            items.append({"id": cid[:192], "name": title[:96], "type": ctype[:48], "favorite": False})
+            item_obj: dict[str, Any] = {
+                "id": cid[:192],
+                "name": title[:96],
+                "type": ctype[:48],
+                "favorite": False,
+            }
+            if thumb.startswith(("http://", "https://")):
+                ak = register_art(art_urls, thumb)
+                if ak:
+                    item_obj["art"] = ak
+            items.append(item_obj)
             if len(items) >= MAX_MEDIA_CATALOG:
                 break
         if items:
@@ -300,12 +567,22 @@ async def async_get_media_catalog(
     source: str,
     filter_mode: str,
     radio_cache: dict[str, tuple[float, list[dict[str, Any]]]],
+    country: str = "NL",
+    art_urls: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Return playable Radio Browser or Spotify items for the Media page and source popup."""
+    """Return playable Radio Browser (country-filtered) or Spotify items with cover art keys."""
     if source == "spotify":
-        ready, msg, items = await _async_browse_spotify(hass, entities)
-        return {"source": "spotify", "filter": "all", "ready": ready, "message": msg, "items": items}
+        ready, msg, items = await _async_browse_spotify(hass, entities, art_urls=art_urls)
+        return {
+            "source": "spotify",
+            "filter": "all",
+            "country": "NL",
+            "ready": ready,
+            "message": msg,
+            "items": items,
+        }
 
+    code = country.upper() if country and country.upper() in RADIO_COUNTRIES else "NL"
     fav_list = [
         item
         for item in (profile.get("radio_favorites") or [])
@@ -314,44 +591,70 @@ async def async_get_media_catalog(
     fav_ids = {item["id"] for item in fav_list}
 
     if filter_mode == "favorites":
-        items = [
-            {
+        items = []
+        for item in fav_list[:MAX_MEDIA_CATALOG]:
+            out_it: dict[str, Any] = {
                 "id": item["id"][:192],
                 "name": str(item.get("name") or item["id"])[:96],
                 "type": str(item.get("type") or "music")[:48],
                 "favorite": True,
             }
-            for item in fav_list[:MAX_MEDIA_CATALOG]
-        ]
+            if item.get("thumb"):
+                ak = register_art(art_urls, item["thumb"])
+                if ak:
+                    out_it["art"] = ak
+            items.append(out_it)
         msg = (
             f"{len(items)} favoriete zender(s)"
             if items
             else "Nog geen favorieten — tik op ☆ bij 'Alles' om zenders toe te voegen."
         )
-        return {"source": "radio", "filter": "favorites", "ready": True, "message": msg, "items": items}
+        return {
+            "source": "radio",
+            "filter": "favorites",
+            "country": code,
+            "ready": True,
+            "message": msg,
+            "items": items,
+        }
 
-    ready, msg, catalog = await _async_browse_radio_browser(hass, radio_cache)
+    ready, msg, catalog = await _async_browse_radio_browser(
+        hass, code, radio_cache, art_urls=art_urls
+    )
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
-    # Favorites first, then Radio Browser popular/country stations.
-    for item in fav_list:
-        seen.add(item["id"])
-        merged.append(
-            {
-                "id": item["id"][:192],
-                "name": str(item.get("name") or item["id"])[:96],
-                "type": str(item.get("type") or "music")[:48],
-                "favorite": True,
-            }
-        )
     for st in catalog:
         if st["id"] in seen:
             continue
         seen.add(st["id"])
-        merged.append({**st, "favorite": st["id"] in fav_ids})
+        out_st: dict[str, Any] = {
+            "id": st["id"],
+            "name": st["name"],
+            "type": st["type"],
+            "favorite": st["id"] in fav_ids,
+        }
+        if st.get("art"):
+            out_st["art"] = st["art"]
+        merged.append(out_st)
         if len(merged) >= MAX_MEDIA_CATALOG:
             break
-    return {"source": "radio", "filter": "all", "ready": ready, "message": msg, "items": merged}
+    return {
+        "source": "radio",
+        "filter": "all",
+        "country": code,
+        "ready": ready,
+        "message": msg,
+        "items": merged,
+    }
+
+
+def _normalize_spotify_uri(media_id: str) -> str:
+    """Convert HA spotify://<entry_id>/spotify:playlist:... into clean spotify:playlist:... URI."""
+    if media_id.startswith("spotify://"):
+        parts = media_id.split("/", 3)
+        if len(parts) == 4 and parts[3].startswith("spotify:"):
+            return parts[3]
+    return media_id
 
 
 async def async_play_media(
@@ -360,47 +663,104 @@ async def async_play_media(
     target_player_id: str,
     media_id: str,
     media_type: str | None = None,
-) -> bool:
-    """Start playback of a Radio Browser or Spotify item on the chosen media_player."""
-    if not target_player_id.startswith("media_player.") or not media_id:
-        return False
+) -> tuple[bool, str | None]:
+    """Start playback of a Radio Browser or Spotify item on the chosen speaker."""
+    if not target_player_id or not media_id:
+        return False, "Ongeldige speler of mediabron."
+
+    is_spotify_uri = (
+        media_id.startswith("spotify:")
+        or media_id.startswith("spotify://")
+        or media_id.startswith("media-source://spotify")
+    )
+
+    if is_spotify_uri:
+        spotify_id = _find_spotify_entity(entities)
+        if not spotify_id:
+            return False, "Spotify-integratie niet gevonden in Home Assistant."
+        sp_state = hass.states.get(spotify_id)
+        if not sp_state or sp_state.state in ("unavailable", "unknown"):
+            return False, "Spotify is niet verbonden in Home Assistant."
+
+        sources = _spotify_sources(hass, spotify_id)
+        clean_uri = _normalize_spotify_uri(media_id)
+        desired_source: str | None = None
+
+        if target_player_id.startswith("spotify_source:"):
+            wanted = target_player_id.split(":", 1)[1]
+            desired_source = next((s for s in sources if s.lower() == wanted.lower()), None)
+        elif target_player_id == spotify_id:
+            cur_src = sp_state.attributes.get("source")
+            if isinstance(cur_src, str) and cur_src in sources:
+                desired_source = cur_src
+            elif sources:
+                desired_source = sources[0]
+        else:
+            target_state = hass.states.get(target_player_id)
+            target_name = getattr(target_state, "name", "") if target_state else ""
+            if target_name:
+                desired_source = next(
+                    (s for s in sources if s.lower() == str(target_name).lower()),
+                    None,
+                )
+                if not desired_source:
+                    desired_source = next(
+                        (
+                            s
+                            for s in sources
+                            if str(target_name).lower() in s.lower()
+                            or s.lower() in str(target_name).lower()
+                        ),
+                        None,
+                    )
+
+        if desired_source:
+            await hass.services.async_call(
+                "media_player",
+                "select_source",
+                {"entity_id": spotify_id, "source": desired_source},
+                blocking=True,
+            )
+            await asyncio.sleep(0.45)
+            await hass.services.async_call(
+                "media_player",
+                "play_media",
+                {
+                    "entity_id": spotify_id,
+                    "media_content_id": clean_uri,
+                    "media_content_type": media_type or "playlist",
+                },
+                blocking=True,
+            )
+            return True, None
+
+        # Optional Spotcast fallback for Cast speakers that aren't currently awake in Spotify Connect.
+        if (
+            target_player_id.startswith("media_player.")
+            and hasattr(hass.services, "has_service")
+            and hass.services.has_service("spotcast", "start")
+        ):
+            await hass.services.async_call(
+                "spotcast",
+                "start",
+                {"entity_id": target_player_id, "uri": clean_uri},
+                blocking=True,
+            )
+            return True, None
+
+        if sources:
+            avail = ", ".join(sources[:3])
+            return False, f"Kies bij 'Afspelen op' een Spotify-apparaat ({avail})."
+        return False, "Open Spotify op een speaker of pc zodat Spotify Connect een doel ziet."
+
+    # Radio Browser or generic media_source playback on a Home Assistant media_player.
+    if not target_player_id.startswith("media_player."):
+        return False, "Kies een Home Assistant-speaker bij 'Afspelen op' om radio af te spelen."
     entry = entities.async_get(target_player_id)
     if entry and (entry.disabled_by or entry.hidden_by):
-        return False
-    target_state = hass.states.get(target_player_id)
-    if not target_state:
-        return False
-
-    is_spotify_uri = media_id.startswith("spotify:") or media_id.startswith("media-source://spotify")
-    spotify_id = _find_spotify_entity(entities) if is_spotify_uri else None
-
-    if is_spotify_uri and spotify_id and target_player_id != spotify_id:
-        sp_state = hass.states.get(spotify_id)
-        if sp_state and sp_state.state not in ("unavailable", "unknown"):
-            sources = sp_state.attributes.get("source_list") or []
-            target_name = getattr(target_state, "name", "") or ""
-            matched = next(
-                (src for src in sources if str(src).lower() == str(target_name).lower()),
-                None,
-            )
-            if matched:
-                await hass.services.async_call(
-                    "media_player",
-                    "select_source",
-                    {"entity_id": spotify_id, "source": matched},
-                    blocking=True,
-                )
-                await hass.services.async_call(
-                    "media_player",
-                    "play_media",
-                    {
-                        "entity_id": spotify_id,
-                        "media_content_id": media_id,
-                        "media_content_type": media_type or "playlist",
-                    },
-                    blocking=True,
-                )
-                return True
+        return False, "Gekozen mediaspeler is uitgeschakeld."
+    if not hass.states.get(target_player_id):
+        return False, "Gekozen mediaspeler is niet beschikbaar."
 
     await hass.services.async_call(
         "media_player",
@@ -412,4 +772,4 @@ async def async_play_media(
         },
         blocking=True,
     )
-    return True
+    return True, None
