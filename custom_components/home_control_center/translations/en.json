@@ -1,0 +1,70 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Home Control Center",
+        "description": "Set up display management for Home Control Center panels."
+      }
+    },
+    "abort": {
+      "already_configured": "Only one Home Control Center instance is supported."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Home Control Center",
+        "menu_options": {
+          "add": "Add display profile",
+          "edit": "Edit display profile",
+          "remove": "Remove display profile",
+          "revoke": "Revoke display / allow re-pair",
+          "pair": "Issue one-time pairing code"
+        }
+      },
+      "add": {
+        "title": "Add display profile"
+      },
+      "edit": {
+        "title": "Edit display profile",
+        "data": {
+          "profile": "Display profile"
+        }
+      },
+      "remove": {
+        "title": "Remove display profile",
+        "data": {
+          "profile": "Display profile"
+        }
+      },
+      "revoke": {
+        "title": "Revoke display token",
+        "data": {
+          "profile": "Display profile"
+        }
+      },
+      "pair": {
+        "title": "Pair display",
+        "description": "Enter this one-time code in the display wizard within 5 minutes: **{code}**"
+      },
+      "profile": {
+        "title": "Display profile",
+        "data": {
+          "name": "Display name",
+          "area": "Room / Area",
+          "media_player": "Default media player",
+          "widgets": "Top widgets (e.g. temperature, humidity)"
+        }
+      }
+    },
+    "error": {
+      "name_empty": "Display name cannot be empty.",
+      "name_too_long": "Name must be at most 80 characters.",
+      "too_many_widgets": "Choose at most eight widgets.",
+      "too_many_profiles": "At most 64 profiles are supported."
+    },
+    "abort": {
+      "no_profiles": "Add a display profile first."
+    }
+  }
+}

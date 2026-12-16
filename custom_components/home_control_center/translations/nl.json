@@ -1,0 +1,70 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Home Control Center",
+        "description": "Beheer wanddisplays voor Home Control Center."
+      }
+    },
+    "abort": {
+      "already_configured": "Er kan maar één Home Control Center-instantie worden toegevoegd."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Home Control Center",
+        "menu_options": {
+          "add": "Scherm toevoegen",
+          "edit": "Scherm bewerken",
+          "remove": "Scherm verwijderen",
+          "revoke": "Koppeling intrekken / opnieuw koppelen",
+          "pair": "Eenmalige koppelcode aanmaken"
+        }
+      },
+      "add": {
+        "title": "Scherm toevoegen"
+      },
+      "edit": {
+        "title": "Scherm bewerken",
+        "data": {
+          "profile": "Schermprofiel"
+        }
+      },
+      "remove": {
+        "title": "Scherm verwijderen",
+        "data": {
+          "profile": "Schermprofiel"
+        }
+      },
+      "revoke": {
+        "title": "Koppeling intrekken",
+        "data": {
+          "profile": "Schermprofiel"
+        }
+      },
+      "pair": {
+        "title": "Scherm koppelen",
+        "description": "Voer deze eenmalige code binnen 5 minuten in op de wizard van het scherm: **{code}**"
+      },
+      "profile": {
+        "title": "Schermprofiel",
+        "data": {
+          "name": "Naam van het scherm",
+          "area": "Kamer / Ruimte",
+          "media_player": "Standaard mediaspeler",
+          "widgets": "Top widgets (bijv. temperatuur, luchtvochtigheid)"
+        }
+      }
+    },
+    "error": {
+      "name_empty": "Vul een naam in voor het scherm.",
+      "name_too_long": "De naam mag maximaal 80 tekens bevatten.",
+      "too_many_widgets": "Kies maximaal acht widgets.",
+      "too_many_profiles": "Er worden maximaal 64 schermen ondersteund."
+    },
+    "abort": {
+      "no_profiles": "Voeg eerst een schermprofiel toe."
+    }
+  }
+}

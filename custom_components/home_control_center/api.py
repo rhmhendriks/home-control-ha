@@ -1,0 +1,355 @@
+"""Token-authenticated pairing, dashboard, and scoped room-action HTTP endpoints."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import secrets
+from typing import Any
+
+from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.helpers import area_registry, device_registry, entity_registry
+
+from .security import Pairing, digest
+
+_LOGGER = logging.getLogger(__name__)
+
+MAX_ENTITIES = 64
+MAX_WIDGETS = 8
+MAX_BODY_BYTES = 2048
+
+ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off"}
+ALLOWED_SWITCH_ACTIONS = {"toggle", "turn_on", "turn_off"}
+ALLOWED_MEDIA_ACTIONS = {"media_play_pause", "volume_up", "volume_down", "volume_set"}
+
+
+def json_no_store(data: dict[str, Any], status: int = 200) -> web.Response:
+    """Return a JSON response with caching disabled."""
+    return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+
+
+async def read_json_body(request: web.Request) -> dict[str, Any] | None:
+    """Read and parse a bounded JSON object from an HTTP request."""
+    if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
+        return None
+    try:
+        raw = bytearray()
+        async for chunk in request.content.iter_chunked(MAX_BODY_BYTES + 1):
+            raw.extend(chunk)
+            if len(raw) > MAX_BODY_BYTES:
+                return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+class Bridge:
+    """Hold ephemeral pairing state and persist hashed display tokens in the config entry."""
+
+    def __init__(self, hass: Any, entry: Any) -> None:
+        """Initialize the bridge bound to a single Home Assistant config entry."""
+        self.hass = hass
+        self.entry = entry
+        self.pairing = Pairing()
+        self.active = True
+
+    @property
+    def profiles(self) -> dict[str, dict[str, Any]]:
+        """Return configured display profiles keyed by profile ID."""
+        return self.entry.data.get("profiles", {})
+
+    def save(self, profiles: dict[str, dict[str, Any]]) -> None:
+        """Persist updated profiles atomically into the config entry."""
+        self.hass.config_entries.async_update_entry(
+            self.entry, data={**self.entry.data, "profiles": profiles}
+        )
+
+    def authenticate(self, request: web.Request) -> tuple[str, dict[str, Any]] | None:
+        """Validate the X-Home-Control-Token header and return (profile_id, profile)."""
+        token = request.headers.get("X-Home-Control-Token", "")
+        if not token or len(token) > 128:
+            return None
+        hashed = digest(token)
+        for profile_id, profile in self.profiles.items():
+            stored = profile.get("token_hash")
+            if stored and hmac.compare_digest(stored, hashed):
+                return profile_id, profile
+        return None
+
+    def register(self) -> None:
+        """Register HTTP views once on the Home Assistant HTTP server."""
+        for view_cls in (SessionView, ClaimView, DashboardView, ActionView):
+            self.hass.http.register_view(view_cls(self.hass))
+
+
+def current(hass: Any) -> Bridge | None:
+    """Look up the active bridge instance so registered views survive integration reloads."""
+    return next(iter(hass.data.get("home_control_center", {}).values()), None)
+
+
+class BaseView(HomeAssistantView):
+    """Base HTTP view using dedicated per-display token authentication."""
+
+    requires_auth = False
+
+    def __init__(self, hass: Any) -> None:
+        """Store Home Assistant reference."""
+        self.hass = hass
+
+
+class SessionView(BaseView):
+    """Exchange a one-time pairing code for a claim session and list of unpaired profiles."""
+
+    url = "/api/home_control_center/pair/session"
+    name = "api:home_control_center:pair:session"
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Validate the pairing code and return claimable display profiles."""
+        bridge = current(self.hass)
+        data = await read_json_body(request)
+        if not bridge or not data:
+            return json_no_store({"error": "unauthorized"}, 401)
+        session = bridge.pairing.exchange(data.get("code"))
+        if not session:
+            return json_no_store({"error": "unauthorized"}, 401)
+        areas = area_registry.async_get(self.hass)
+        profiles = []
+        for key, profile in bridge.profiles.items():
+            if profile.get("token_hash"):
+                continue
+            area = areas.async_get_area(profile["area"])
+            profiles.append(
+                {
+                    "id": key,
+                    "name": profile["name"],
+                    "area": area.name if area else profile["area"],
+                }
+            )
+        profiles.sort(key=lambda item: item["name"].lower())
+        return json_no_store({"session": session, "profiles": profiles})
+
+
+class ClaimView(BaseView):
+    """Claim an unpaired display profile and issue a per-display bearer token."""
+
+    url = "/api/home_control_center/pair/claim"
+    name = "api:home_control_center:pair:claim"
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Bind the selected profile to a newly generated token."""
+        bridge = current(self.hass)
+        data = await read_json_body(request)
+        if not bridge or not data or not bridge.pairing.valid_session(data.get("session")):
+            return json_no_store({"error": "unauthorized"}, 401)
+        profile_id = data.get("profile_id")
+        if not isinstance(profile_id, str) or len(profile_id) > 128:
+            return json_no_store({"error": "invalid_profile"}, 400)
+        profiles = dict(bridge.profiles)
+        profile = profiles.get(profile_id)
+        if not profile or profile.get("token_hash"):
+            return json_no_store({"error": "invalid_profile"}, 400)
+        token = secrets.token_urlsafe(32)
+        profiles[profile_id] = {**profile, "token_hash": digest(token)}
+        bridge.save(profiles)
+        bridge.pairing.consume(data["session"])
+        _LOGGER.info("Display profile '%s' claimed", profile["name"])
+        return json_no_store({"token": token})
+
+
+class DashboardView(BaseView):
+    """Return the room-scoped dashboard payload for the authenticated display."""
+
+    url = "/api/home_control_center/dashboard"
+    name = "api:home_control_center:dashboard"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Fetch current widgets, media player, lights, switches, and devices for the display."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        _, profile = auth
+        return json_no_store(build_dashboard(self.hass, profile))
+
+
+class ActionView(BaseView):
+    """Execute a scoped control action on a light, switch, or default media player."""
+
+    url = "/api/home_control_center/action"
+    name = "api:home_control_center:action"
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Validate entity scope and action, call HA service, and return updated dashboard."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        _, profile = auth
+
+        data = await read_json_body(request)
+        if not data:
+            return json_no_store({"error": "invalid_request"}, 400)
+
+        entity_id = data.get("entity_id")
+        action = data.get("action")
+        if not isinstance(entity_id, str) or not isinstance(action, str):
+            return json_no_store({"error": "invalid_request"}, 400)
+
+        service_call = validate_scoped_action(self.hass, profile, entity_id, action, data.get("value"))
+        if not service_call:
+            return json_no_store({"error": "forbidden"}, 403)
+
+        domain, service, service_data = service_call
+        try:
+            await self.hass.services.async_call(domain, service, service_data, blocking=True)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Failed executing %s.%s for %s", domain, service, entity_id)
+            return json_no_store({"error": "service_failed"}, 502)
+
+        return json_no_store(build_dashboard(self.hass, profile))
+
+
+def _effective_area(entry: Any, devices: Any) -> str | None:
+    """Resolve an entity's area, with direct entity assignment overriding its device area."""
+    if entry.area_id:
+        return entry.area_id
+    if entry.device_id:
+        device = devices.async_get(entry.device_id)
+        if device:
+            return device.area_id
+    return None
+
+
+def _is_primary_entity(entry: Any) -> bool:
+    """Return True if an entity should appear in automatic room discovery."""
+    if entry.disabled_by or entry.hidden_by:
+        return False
+    category = getattr(entry, "entity_category", None)
+    if category is not None and str(category) not in ("", "None"):
+        return False
+    return True
+
+
+def _serialize_entity(hass: Any, entities: Any, entity_id: str, include_media: bool = False) -> dict[str, Any] | None:
+    """Serialize one entity into a compact, bounded representation."""
+    entry = entities.async_get(entity_id)
+    if entry and (entry.disabled_by or entry.hidden_by):
+        return None
+    state = hass.states.get(entity_id)
+    if not entry and not state:
+        return None
+    value = state.state if state and state.state not in ("unavailable", "unknown") else None
+    name = (
+        state.name
+        if state and getattr(state, "name", None)
+        else (entry.name or entry.original_name or entity_id if entry else entity_id)
+    )
+    unit = (
+        str(state.attributes["unit_of_measurement"])
+        if state and state.attributes.get("unit_of_measurement") is not None
+        else None
+    )
+    obj: dict[str, Any] = {"id": entity_id, "name": name, "state": value, "unit": unit}
+    if include_media and state:
+        title = state.attributes.get("media_title")
+        artist = state.attributes.get("media_artist") or state.attributes.get("media_channel")
+        volume = state.attributes.get("volume_level")
+        if isinstance(title, str) and title:
+            obj["title"] = title[:96]
+        if isinstance(artist, str) and artist:
+            obj["artist"] = artist[:96]
+        if isinstance(volume, (int, float)) and 0.0 <= volume <= 1.0:
+            obj["volume"] = int(round(volume * 100))
+    return obj
+
+
+def validate_scoped_action(
+    hass: Any,
+    profile: dict[str, Any],
+    entity_id: str,
+    action: str,
+    value: Any = None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Verify that the entity belongs to the display profile and the action is allowlisted."""
+    if "." not in entity_id:
+        return None
+    domain = entity_id.split(".", 1)[0]
+    entities = entity_registry.async_get(hass)
+    devices = device_registry.async_get(hass)
+
+    if domain == "media_player":
+        if entity_id != profile.get("media_player") or action not in ALLOWED_MEDIA_ACTIONS:
+            return None
+        service_data: dict[str, Any] = {"entity_id": entity_id}
+        if action == "volume_set":
+            if not isinstance(value, (int, float)) or not (0 <= value <= 100):
+                return None
+            service_data["volume_level"] = round(float(value) / 100.0, 2)
+        return domain, action, service_data
+
+    entry = entities.async_get(entity_id)
+    if not entry or entry.disabled_by or entry.hidden_by:
+        return None
+    if _effective_area(entry, devices) != profile["area"]:
+        return None
+
+    if domain == "light" and action in ALLOWED_LIGHT_ACTIONS:
+        return domain, action, {"entity_id": entity_id}
+    if domain == "switch" and action in ALLOWED_SWITCH_ACTIONS:
+        return domain, action, {"entity_id": entity_id}
+    return None
+
+
+def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    """Project a display profile's area entities, widgets, and default media player."""
+    entities = entity_registry.async_get(hass)
+    devices = device_registry.async_get(hass)
+    areas = area_registry.async_get(hass)
+    area = areas.async_get_area(profile["area"])
+
+    media_id = profile.get("media_player")
+    media_obj = _serialize_entity(hass, entities, media_id, include_media=True) if media_id else None
+
+    result: dict[str, Any] = {
+        "name": profile["name"],
+        "area": area.name if area else profile["area"],
+        "media_player": media_obj,
+        "widgets": [],
+        "lights": [],
+        "switches": [],
+        "devices": [],
+    }
+    used: set[str] = set()
+    if media_obj:
+        used.add(media_obj["id"])
+
+    for entity_id in profile.get("widgets", [])[:MAX_WIDGETS]:
+        if entity_id in used:
+            continue
+        obj = _serialize_entity(hass, entities, entity_id)
+        if obj:
+            result["widgets"].append(obj)
+            used.add(entity_id)
+
+    candidates = []
+    for entry in entities.entities.values():
+        if entry.entity_id in used or not _is_primary_entity(entry):
+            continue
+        if _effective_area(entry, devices) != profile["area"]:
+            continue
+        obj = _serialize_entity(hass, entities, entry.entity_id)
+        if obj:
+            candidates.append((entry.entity_id.split(".", 1)[0], obj))
+
+    candidates.sort(key=lambda pair: (pair[1]["name"].lower(), pair[1]["id"]))
+    for domain, obj in candidates:
+        if len(used) >= MAX_ENTITIES:
+            break
+        group = "lights" if domain == "light" else "switches" if domain == "switch" else "devices"
+        result[group].append(obj)
+        used.add(obj["id"])
+
+    return result

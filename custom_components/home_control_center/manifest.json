@@ -1,0 +1,12 @@
+{
+  "domain": "home_control_center",
+  "name": "Home Control Center",
+  "version": "0.0.1",
+  "config_flow": true,
+  "dependencies": ["http"],
+  "requirements": [],
+  "codeowners": ["@rhmhendriks"],
+  "documentation": "https://github.com/rhmhendriks/home-control-ha",
+  "issue_tracker": "https://github.com/rhmhendriks/home-control-ha/issues",
+  "iot_class": "local_polling"
+}

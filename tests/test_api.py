@@ -1,0 +1,213 @@
+"""Unit tests for Home Control Center HA dashboard projection and scoped actions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import importlib.util
+from pathlib import Path
+import sys
+import types
+import unittest
+
+
+def _load_api_module():
+    """Load api.py with lightweight Home Assistant stubs for host unit testing."""
+    ha_pkg = types.ModuleType("homeassistant")
+    ha_components = types.ModuleType("homeassistant.components")
+    ha_http = types.ModuleType("homeassistant.components.http")
+    ha_helpers = types.ModuleType("homeassistant.helpers")
+
+    class _View:
+        pass
+
+    ha_http.HomeAssistantView = _View
+
+    for reg_name in ("area_registry", "device_registry", "entity_registry"):
+        mod = types.ModuleType(f"homeassistant.helpers.{reg_name}")
+        mod.async_get = lambda hass, key=reg_name: getattr(hass, key)
+        setattr(ha_helpers, reg_name, mod)
+        sys.modules[f"homeassistant.helpers.{reg_name}"] = mod
+
+    aiohttp_mod = types.ModuleType("aiohttp")
+    aiohttp_web = types.ModuleType("aiohttp.web")
+    aiohttp_web.Response = object
+    aiohttp_web.Request = object
+    aiohttp_web.json_response = lambda data, status=200, headers=None: (status, data, headers)
+    aiohttp_mod.web = aiohttp_web
+
+    sys.modules["aiohttp"] = aiohttp_mod
+    sys.modules["aiohttp.web"] = aiohttp_web
+    sys.modules["homeassistant"] = ha_pkg
+    sys.modules["homeassistant.components"] = ha_components
+    sys.modules["homeassistant.components.http"] = ha_http
+    sys.modules["homeassistant.helpers"] = ha_helpers
+
+    comp_dir = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components/home_control_center"
+    )
+    pkg = types.ModuleType("hcc_test_pkg")
+    pkg.__path__ = [str(comp_dir)]
+    sys.modules["hcc_test_pkg"] = pkg
+
+    sec_spec = importlib.util.spec_from_file_location("hcc_test_pkg.security", comp_dir / "security.py")
+    sec_mod = importlib.util.module_from_spec(sec_spec)
+    sys.modules["hcc_test_pkg.security"] = sec_mod
+    sec_spec.loader.exec_module(sec_mod)
+
+    api_spec = importlib.util.spec_from_file_location("hcc_test_pkg.api", comp_dir / "api.py")
+    api_mod = importlib.util.module_from_spec(api_spec)
+    sys.modules["hcc_test_pkg.api"] = api_mod
+    api_spec.loader.exec_module(api_mod)
+    return api_mod
+
+
+api = _load_api_module()
+
+
+@dataclass
+class FakeArea:
+    id: str
+    name: str
+
+
+@dataclass
+class FakeDevice:
+    id: str
+    area_id: str | None = None
+
+
+@dataclass
+class FakeEntityEntry:
+    entity_id: str
+    area_id: str | None = None
+    device_id: str | None = None
+    name: str | None = None
+    original_name: str | None = None
+    disabled_by: str | None = None
+    hidden_by: str | None = None
+    entity_category: str | None = None
+
+
+@dataclass
+class FakeState:
+    entity_id: str
+    state: str
+    name: str
+    attributes: dict = field(default_factory=dict)
+
+
+class FakeRegistry:
+    def __init__(self, items: dict) -> None:
+        self.entities = items
+
+    def get(self, key: str):
+        return self.entities.get(key)
+
+    def async_get(self, key: str):
+        return self.entities.get(key)
+
+    def async_get_area(self, key: str):
+        return self.entities.get(key)
+
+
+class FakeHass:
+    def __init__(self, areas, devices, entities, states) -> None:
+        self.area_registry = FakeRegistry(areas)
+        self.device_registry = FakeRegistry(devices)
+        self.entity_registry = FakeRegistry(entities)
+        self.states = FakeRegistry(states)
+
+
+class DashboardAndActionTests(unittest.TestCase):
+    """Verify room scoping, category grouping, widgets, media player, and action checks."""
+
+    def setUp(self) -> None:
+        areas = {"living": FakeArea("living", "Woonkamer"), "kitchen": FakeArea("kitchen", "Keuken")}
+        devices = {
+            "dev_living": FakeDevice("dev_living", "living"),
+            "dev_kitchen": FakeDevice("dev_kitchen", "kitchen"),
+        }
+        entities = {
+            "light.plafond": FakeEntityEntry("light.plafond", device_id="dev_living"),
+            "light.keuken": FakeEntityEntry("light.keuken", device_id="dev_kitchen"),
+            "light.override": FakeEntityEntry("light.override", area_id="living", device_id="dev_kitchen"),
+            "switch.koffie": FakeEntityEntry("switch.koffie", device_id="dev_living"),
+            "sensor.temp": FakeEntityEntry("sensor.temp", device_id="dev_living"),
+            "sensor.hum": FakeEntityEntry("sensor.hum", device_id="dev_living"),
+            "sensor.rssi": FakeEntityEntry("sensor.rssi", device_id="dev_living", entity_category="diagnostic"),
+            "binary_sensor.deur": FakeEntityEntry("binary_sensor.deur", device_id="dev_living"),
+            "light.hidden": FakeEntityEntry("light.hidden", device_id="dev_living", hidden_by="user"),
+            "media_player.nest": FakeEntityEntry("media_player.nest", device_id="dev_living"),
+        }
+        states = {
+            "light.plafond": FakeState("light.plafond", "on", "Plafondlamp"),
+            "light.keuken": FakeState("light.keuken", "off", "Keukenlamp"),
+            "light.override": FakeState("light.override", "off", "Leeslamp"),
+            "switch.koffie": FakeState("switch.koffie", "off", "Koffie"),
+            "sensor.temp": FakeState("sensor.temp", "21.5", "Temperatuur", {"unit_of_measurement": "°C"}),
+            "sensor.hum": FakeState("sensor.hum", "48", "Luchtvochtigheid", {"unit_of_measurement": "%"}),
+            "sensor.rssi": FakeState("sensor.rssi", "-62", "WiFi Signaal", {"unit_of_measurement": "dBm"}),
+            "binary_sensor.deur": FakeState("binary_sensor.deur", "off", "Voordeur"),
+            "light.hidden": FakeState("light.hidden", "on", "Verborgen"),
+            "media_player.nest": FakeState(
+                "media_player.nest",
+                "playing",
+                "Nest Mini",
+                {"media_title": "NPO Radio 2", "media_artist": "Live", "volume_level": 0.45},
+            ),
+        }
+        self.hass = FakeHass(areas, devices, entities, states)
+        self.profile = {
+            "name": "Woonkamer paneel",
+            "area": "living",
+            "media_player": "media_player.nest",
+            "widgets": ["sensor.temp", "sensor.hum"],
+        }
+
+    def test_dashboard_groups_and_scoping(self) -> None:
+        result = api.build_dashboard(self.hass, self.profile)
+        self.assertEqual(result["name"], "Woonkamer paneel")
+        self.assertEqual(result["area"], "Woonkamer")
+        self.assertEqual([w["id"] for w in result["widgets"]], ["sensor.temp", "sensor.hum"])
+        self.assertEqual([l["id"] for l in result["lights"]], ["light.override", "light.plafond"])
+        self.assertEqual([s["id"] for s in result["switches"]], ["switch.koffie"])
+        # Diagnostic sensor.rssi and already-placed widgets/media_player must be excluded from devices.
+        self.assertEqual([d["id"] for d in result["devices"]], ["binary_sensor.deur"])
+        self.assertEqual(result["media_player"]["title"], "NPO Radio 2")
+        self.assertEqual(result["media_player"]["volume"], 45)
+
+    def test_scoped_action_authorization(self) -> None:
+        # Allowed room light and switch
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "light.plafond", "toggle"),
+            ("light", "toggle", {"entity_id": "light.plafond"}),
+        )
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "switch.koffie", "toggle"),
+            ("switch", "toggle", {"entity_id": "switch.koffie"}),
+        )
+        # Foreign area light must be rejected
+        self.assertIsNone(
+            api.validate_scoped_action(self.hass, self.profile, "light.keuken", "toggle")
+        )
+        # Non-allowlisted domain/action must be rejected
+        self.assertIsNone(
+            api.validate_scoped_action(self.hass, self.profile, "binary_sensor.deur", "toggle")
+        )
+        # Default media player actions
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "media_player.nest", "media_play_pause"),
+            ("media_player", "media_play_pause", {"entity_id": "media_player.nest"}),
+        )
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "media_player.nest", "volume_set", 60),
+            ("media_player", "volume_set", {"entity_id": "media_player.nest", "volume_level": 0.6}),
+        )
+        self.assertIsNone(
+            api.validate_scoped_action(self.hass, self.profile, "media_player.nest", "volume_set", 150)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
