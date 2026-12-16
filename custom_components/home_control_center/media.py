@@ -154,6 +154,17 @@ def _spotify_sources(hass: Any, spotify_id: str | None) -> list[str]:
     return [str(s) for s in raw if isinstance(s, str) and s.strip()]
 
 
+def _has_spotcast(hass: Any) -> bool:
+    """Return True if Spotcast (v6 play_media or legacy start) is available in HA."""
+    services = getattr(hass, "services", None)
+    if not services or not hasattr(services, "has_service"):
+        return False
+    return bool(
+        services.has_service("spotcast", "play_media")
+        or services.has_service("spotcast", "start")
+    )
+
+
 def serialize_media_player(
     hass: Any,
     entities: Any,
@@ -161,6 +172,7 @@ def serialize_media_player(
     is_default: bool = False,
     art_urls: dict[str, str] | None = None,
     spotify_sources_lower: set[str] | None = None,
+    spotcast_available: bool = False,
 ) -> dict[str, Any] | None:
     """Serialize one media_player entity into a compact display payload with optional art key."""
     entry = entities.async_get(entity_id)
@@ -180,6 +192,7 @@ def serialize_media_player(
     artist = attrs.get("media_artist") or attrs.get("media_channel") or attrs.get("app_name")
     volume = attrs.get("volume_level")
     muted = bool(attrs.get("is_volume_muted", False))
+    platform = getattr(entry, "platform", None) if entry else None
 
     obj: dict[str, Any] = {
         "id": entity_id,
@@ -189,7 +202,8 @@ def serialize_media_player(
         "muted": muted,
         "is_default": is_default,
         "spotify_capable": bool(
-            spotify_sources_lower and str(name).lower() in spotify_sources_lower
+            (spotify_sources_lower and str(name).lower() in spotify_sources_lower)
+            or (spotcast_available and platform in ("cast", "spotcast"))
         ),
     }
     if isinstance(title, str) and title:
@@ -219,6 +233,7 @@ def build_media_summary(
     spotify_id = _find_spotify_entity(entities)
     sp_sources = _spotify_sources(hass, spotify_id)
     sp_sources_lower = {s.lower() for s in sp_sources}
+    spotcast_ok = _has_spotcast(hass)
 
     spotify_ready = False
     spotify_message = "Spotify-integratie niet ingesteld in Home Assistant."
@@ -253,6 +268,7 @@ def build_media_summary(
             is_default=is_default,
             art_urls=art_urls,
             spotify_sources_lower=sp_sources_lower,
+            spotcast_available=spotcast_ok,
         )
         if not obj:
             return
@@ -736,19 +752,27 @@ async def async_play_media(
             )
             return True, None
 
-        # Optional Spotcast fallback for Cast speakers that aren't currently awake in Spotify Connect.
-        if (
-            target_player_id.startswith("media_player.")
-            and hasattr(hass.services, "has_service")
-            and hass.services.has_service("spotcast", "start")
-        ):
-            await hass.services.async_call(
-                "spotcast",
-                "start",
-                {"entity_id": target_player_id, "uri": clean_uri},
-                blocking=True,
-            )
-            return True, None
+        # Spotcast v6 (spotcast.play_media) or legacy Spotcast (spotcast.start) for Google Cast speakers.
+        if target_player_id.startswith("media_player.") and hasattr(hass.services, "has_service"):
+            if hass.services.has_service("spotcast", "play_media"):
+                await hass.services.async_call(
+                    "spotcast",
+                    "play_media",
+                    {
+                        "media_player": {"entity_id": target_player_id},
+                        "spotify_uri": clean_uri,
+                    },
+                    blocking=True,
+                )
+                return True, None
+            if hass.services.has_service("spotcast", "start"):
+                await hass.services.async_call(
+                    "spotcast",
+                    "start",
+                    {"entity_id": target_player_id, "uri": clean_uri},
+                    blocking=True,
+                )
+                return True, None
 
         if sources:
             avail = ", ".join(sources[:3])

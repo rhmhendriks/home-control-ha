@@ -589,6 +589,46 @@ class DashboardAndActionTests(unittest.TestCase):
             ("media_player", "play_media", {"entity_id": "media_player.spotify_user", "media_content_id": "spotify:playlist:xyz", "media_content_type": "playlist"}),
         )
 
+        # Verify Spotcast v6 plays Spotify onto a Google Cast speaker not in Spotify Connect source_list
+        self.hass.entity_registry.entities["media_player.cast_living"] = FakeEntityEntry("media_player.cast_living")
+        self.hass.states.entities["media_player.cast_living"] = FakeState(
+            "media_player.cast_living", "off", "Chromecast Woonkamer", {}
+        )
+        cast_calls = []
+
+        class _FakeSpotcastServices:
+            def has_service(self, domain, service):
+                return (domain, service) == ("spotcast", "play_media")
+
+            async def async_call(self, domain, service, data, blocking=False):
+                cast_calls.append((domain, service, data))
+
+        self.hass.services = _FakeSpotcastServices()
+        ok2, err2 = asyncio.run(
+            media_mod.async_play_media(
+                self.hass,
+                self.hass.entity_registry,
+                "media_player.cast_living",
+                "spotify://entry123/spotify:playlist:cast123",
+                "playlist",
+            )
+        )
+        self.assertTrue(ok2)
+        self.assertIsNone(err2)
+        self.assertEqual(
+            cast_calls,
+            [
+                (
+                    "spotcast",
+                    "play_media",
+                    {
+                        "media_player": {"entity_id": "media_player.cast_living"},
+                        "spotify_uri": "spotify:playlist:cast123",
+                    },
+                )
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
