@@ -14,6 +14,13 @@ from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.helpers import area_registry, device_registry, entity_registry
 
+from .media import (
+    ALLOWED_MEDIA_ACTIONS,
+    async_get_media_catalog,
+    async_play_media,
+    build_media_summary,
+    toggle_radio_favorite,
+)
 from .security import Pairing, digest
 
 _LOGGER = logging.getLogger(__name__)
@@ -23,7 +30,7 @@ MAX_WIDGETS = 8
 MIN_ENERGY_CIRCLES = 2
 MAX_ENERGY_CIRCLES = 6
 MAX_ENERGY_STATS = 4
-MAX_ENERGY_DEVICES = 8
+MAX_ENERGY_DEVICES = 20
 MAX_ENERGY_FAVORITES = 2
 ENERGY_LAYOUTS = ("auto", "single_row", "grid_2", "grid_3")
 ENERGY_PERIODS = ("day", "week", "month", "year")
@@ -33,7 +40,6 @@ MAX_BODY_BYTES = 2048
 ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off", "set_brightness", "set_kelvin", "set_rgb"}
 ALLOWED_SWITCH_ACTIONS = {"toggle", "turn_on", "turn_off"}
 ALLOWED_SCENE_ACTIONS = {"turn_on"}
-ALLOWED_MEDIA_ACTIONS = {"media_play_pause", "volume_up", "volume_down", "volume_set"}
 
 COLOR_MODES = {"hs", "rgb", "rgbw", "rgbww", "xy"}
 DIM_MODES = {"brightness", "color_temp", "white"} | COLOR_MODES
@@ -70,6 +76,7 @@ class Bridge:
         self.entry = entry
         self.pairing = Pairing()
         self.stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
+        self.radio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.active = True
 
     @property
@@ -97,7 +104,7 @@ class Bridge:
 
     def register(self) -> None:
         """Register HTTP views once on the Home Assistant HTTP server."""
-        for view_cls in (SessionView, ClaimView, DashboardView, ActionView):
+        for view_cls in (SessionView, ClaimView, DashboardView, MediaCatalogView, ActionView):
             self.hass.http.register_view(view_cls(self.hass))
 
 
@@ -196,6 +203,32 @@ class DashboardView(BaseView):
         return json_no_store(payload)
 
 
+class MediaCatalogView(BaseView):
+    """Return playable Radio Browser stations (favorites/all) or Spotify playlists."""
+
+    url = "/api/home_control_center/media/catalog"
+    name = "api:home_control_center:media:catalog"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Fetch Radio Browser or Spotify items for the authenticated display."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        _, profile = auth
+        source = request.query.get("source", "radio") if hasattr(request, "query") else "radio"
+        if source not in ("radio", "spotify"):
+            source = "radio"
+        filt = request.query.get("filter", "all") if hasattr(request, "query") else "all"
+        if filt not in ("all", "favorites"):
+            filt = "all"
+        entities = entity_registry.async_get(self.hass)
+        payload = await async_get_media_catalog(
+            self.hass, entities, profile, source, filt, bridge.radio_cache
+        )
+        return json_no_store(payload)
+
+
 class ActionView(BaseView):
     """Execute a scoped control action or toggle one of the two favorite energy meters."""
 
@@ -223,7 +256,11 @@ class ActionView(BaseView):
 
         if action == "toggle_energy_favorite":
             ha_sources = await _async_get_ha_energy_sources(self.hass)
-            updated = toggle_energy_favorite(profile, entity_id, ha_sources["devices"])
+            entities = entity_registry.async_get(self.hass)
+            all_devs = _discover_all_energy_devices(
+                self.hass, entities, ha_sources, list((profile.get("energy") or {}).get("devices") or [])
+            )
+            updated = toggle_energy_favorite(profile, entity_id, all_devs)
             if updated is None:
                 return json_no_store({"error": "forbidden"}, 403)
             profiles = dict(bridge.profiles)
@@ -231,6 +268,39 @@ class ActionView(BaseView):
             bridge.save(profiles)
             payload = await async_build_dashboard(
                 self.hass, updated, period=period, stat_cache=bridge.stat_cache
+            )
+            return json_no_store(payload)
+
+        if action == "toggle_radio_favorite":
+            media_id = data.get("media_id")
+            if not isinstance(media_id, str) or not media_id or len(media_id) > 192:
+                return json_no_store({"error": "invalid_request"}, 400)
+            updated = toggle_radio_favorite(
+                profile,
+                media_id,
+                data.get("name") if isinstance(data.get("name"), str) else None,
+                data.get("media_type") if isinstance(data.get("media_type"), str) else None,
+            )
+            profiles = dict(bridge.profiles)
+            profiles[profile_id] = updated
+            bridge.save(profiles)
+            return json_no_store({"ok": True})
+
+        if action == "play_media":
+            media_id = data.get("media_id")
+            media_type = data.get("media_type") if isinstance(data.get("media_type"), str) else None
+            if not isinstance(media_id, str) or not media_id or len(media_id) > 192:
+                return json_no_store({"error": "invalid_request"}, 400)
+            entities = entity_registry.async_get(self.hass)
+            try:
+                ok = await async_play_media(self.hass, entities, entity_id, media_id, media_type)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Failed playing media %s on %s", media_id, entity_id)
+                return json_no_store({"error": "service_failed"}, 502)
+            if not ok:
+                return json_no_store({"error": "forbidden"}, 403)
+            payload = await async_build_dashboard(
+                self.hass, profile, period=period, stat_cache=bridge.stat_cache
             )
             return json_no_store(payload)
 
@@ -720,6 +790,145 @@ def _resolve_sources(override: str | None, ha_defaults: list[str]) -> list[str]:
     return list(ha_defaults)
 
 
+def _is_sub_phase_or_tariff(entity_id: str) -> bool:
+    """Filter out per-phase / per-tariff / cost sub-sensors when auto-discovering primary meters."""
+    low = entity_id.lower()
+    noise_tokens = (
+        "_fase_",
+        "_phase_",
+        "_l1",
+        "_l2",
+        "_l3",
+        "_tarief_",
+        "_tariff_",
+        "_cost",
+        "_compensation",
+        "_voltage",
+        "_spanning",
+        "_current",
+        "_stroom",
+    )
+    return any(tok in low for tok in noise_tokens)
+
+
+def _find_device_power_sensor(
+    hass: Any,
+    entities: Any,
+    ref_entity_ids: list[str],
+) -> str | None:
+    """Generically find a live power (W) sensor belonging to the same HA device as an energy source."""
+    ref_devices: set[str] = set()
+    for eid in ref_entity_ids:
+        entry = entities.async_get(eid)
+        if entry and entry.device_id:
+            ref_devices.add(entry.device_id)
+    if not ref_devices:
+        return None
+
+    candidates: list[tuple[int, str]] = []
+    for entry in entities.entities.values():
+        if entry.device_id not in ref_devices or not _is_primary_entity(entry):
+            continue
+        if not entry.entity_id.startswith("sensor."):
+            continue
+        state = hass.states.get(entry.entity_id)
+        if not state:
+            continue
+        dc = state.attributes.get("device_class")
+        unit = state.attributes.get("unit_of_measurement")
+        if dc == "power" or unit in ("W", "kW"):
+            penalty = 1 if _is_sub_phase_or_tariff(entry.entity_id) else 0
+            candidates.append((penalty, entry.entity_id))
+    candidates.sort()
+    return candidates[0][1] if candidates else None
+
+
+def _discover_all_energy_devices(
+    hass: Any,
+    entities: Any,
+    ha_sources: dict[str, Any],
+    configured_devices: list[str],
+) -> list[str]:
+    """Generically collect all primary energy/power/gas/water meters across HA devices."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    covered_devices: set[str] = set()
+
+    def _add(eid: str) -> None:
+        if not eid or eid in seen or not eid.startswith("sensor."):
+            return
+        entry = entities.async_get(eid)
+        if entry and (entry.disabled_by or entry.hidden_by):
+            return
+        seen.add(eid)
+        ordered.append(eid)
+        if entry and entry.device_id:
+            covered_devices.add(entry.device_id)
+
+    for eid in configured_devices:
+        _add(eid)
+    for eid in ha_sources.get("devices") or []:
+        _add(eid)
+
+    # Scan all primary power/energy/gas/water sensors generically across HA devices.
+    per_device: dict[str, list[tuple[int, int, str]]] = {}
+    standalone: list[tuple[int, int, str]] = []
+
+    for entry in entities.entities.values():
+        eid = entry.entity_id
+        if eid in seen or not eid.startswith("sensor.") or not _is_primary_entity(entry):
+            continue
+        if _is_sub_phase_or_tariff(eid):
+            continue
+        state = hass.states.get(eid)
+        if not state:
+            continue
+        dc = state.attributes.get("device_class")
+        unit = state.attributes.get("unit_of_measurement")
+        if dc not in ("power", "energy", "gas", "water") and unit not in ("W", "kW", "kWh", "m³", "m3"):
+            continue
+        # Rank live power (0) above gas/water (1) above energy kWh (2), and available above unavailable.
+        avail_rank = 0 if state.state not in ("unavailable", "unknown", "") else 1
+        if dc == "power" or unit in ("W", "kW"):
+            kind_rank = 0
+        elif dc in ("gas", "water") or unit in ("m³", "m3"):
+            kind_rank = 1
+        else:
+            kind_rank = 2
+        item = (avail_rank, kind_rank, eid)
+        if entry.device_id:
+            per_device.setdefault(entry.device_id, []).append(item)
+        else:
+            standalone.append(item)
+
+    extra: list[tuple[int, int, str]] = []
+    for dev_id, items in per_device.items():
+        items.sort()
+        # Pick best live power sensor (and also keep gas/water if on same smart meter device).
+        picked_power = False
+        picked_other = False
+        for it in items:
+            _, kind_rank, _ = it
+            if kind_rank == 0 and not picked_power:
+                extra.append(it)
+                picked_power = True
+            elif kind_rank == 1 and not picked_other:
+                extra.append(it)
+                picked_other = True
+            elif not picked_power and not picked_other and dev_id not in covered_devices:
+                extra.append(it)
+                picked_other = True
+    extra.extend(standalone)
+    extra.sort(key=lambda t: (t[0], t[1], t[2]))
+
+    for _, _, eid in extra:
+        if len(ordered) >= MAX_ENERGY_DEVICES:
+            break
+        _add(eid)
+
+    return ordered[:MAX_ENERGY_DEVICES]
+
+
 async def _async_build_energy(
     hass: Any,
     entities: Any,
@@ -753,7 +962,7 @@ async def _async_build_energy(
     circle_ids = list(cfg.get("circles") or [])[:MAX_ENERGY_CIRCLES]
     stat_ids_cfg = list(cfg.get("stats") or [])[:MAX_ENERGY_STATS]
     raw_devices = list(cfg.get("devices") or [])
-    device_ids = (raw_devices if raw_devices else list(ha_sources["devices"]))[:MAX_ENERGY_DEVICES]
+    device_ids = _discover_all_energy_devices(hass, entities, ha_sources, raw_devices)
 
     today_needed = {
         eid
@@ -810,8 +1019,16 @@ async def _async_build_energy(
             obj["favorite"] = entity_id in favorites
             devices.append(obj)
 
-    grid_power_id = cfg.get("grid_power") or (ha_sources["grid_power"][0] if ha_sources["grid_power"] else None)
-    solar_power_id = cfg.get("solar_power") or (ha_sources["solar_power"][0] if ha_sources["solar_power"] else None)
+    grid_power_id = (
+        cfg.get("grid_power")
+        or (ha_sources["grid_power"][0] if ha_sources["grid_power"] else None)
+        or _find_device_power_sensor(hass, entities, grid_from_ids)
+    )
+    solar_power_id = (
+        cfg.get("solar_power")
+        or (ha_sources["solar_power"][0] if ha_sources["solar_power"] else None)
+        or _find_device_power_sensor(hass, entities, solar_ids)
+    )
 
     grid_w = _float_state(hass, grid_power_id)
     solar_w = _float_state(hass, solar_power_id)
@@ -869,6 +1086,67 @@ async def _async_build_energy(
         home_kwh = round(max(0.0, g_in + s_to_home), 2)
 
     low_carbon_kwh = _compute_low_carbon_kwh(hass, period_stats, grid_from_ids, fossil_id)
+
+    # Auto-populate HomeWizard-style circles from HA Energy when user has not selected custom circles.
+    if not circles and (home_w is not None or home_kwh is not None or gas_m3 is not None):
+        circles.append(
+            {
+                "id": grid_power_id or "energy.home_w",
+                "name": "Stroomverbruik",
+                "state": f"{int(round(home_w))}" if home_w is not None else None,
+                "unit": "W",
+                "scope": "live",
+            }
+        )
+        if solar_w is not None:
+            circles.append(
+                {
+                    "id": solar_power_id or "energy.solar_w",
+                    "name": "Opwek",
+                    "state": f"{int(round(solar_w))}",
+                    "unit": "W",
+                    "scope": "live",
+                }
+            )
+        else:
+            circles.append(
+                {
+                    "id": "energy.home_kwh",
+                    "name": "Stroom vandaag",
+                    "state": _format_period_value(home_kwh, "kWh") if home_kwh is not None else None,
+                    "unit": "kWh",
+                    "scope": "day",
+                }
+            )
+        circles.append(
+            {
+                "id": gas_ids[0] if gas_ids else "energy.gas_m3",
+                "name": "Gas",
+                "state": _format_period_value(gas_m3, "m³") if gas_m3 is not None else None,
+                "unit": "m³",
+                "scope": "day",
+            }
+        )
+        if water_m3 is not None or water_ids:
+            circles.append(
+                {
+                    "id": water_ids[0] if water_ids else "energy.water_m3",
+                    "name": "Water",
+                    "state": _format_period_value(water_m3, "m³") if water_m3 is not None else None,
+                    "unit": "m³",
+                    "scope": "day",
+                }
+            )
+        else:
+            circles.append(
+                {
+                    "id": "energy.cost_eur",
+                    "name": "Kosten",
+                    "state": f"{cost_eur:.2f}" if cost_eur is not None else None,
+                    "unit": "€",
+                    "scope": "day",
+                }
+            )
 
     flow = {
         "period": period,
@@ -972,13 +1250,20 @@ def validate_scoped_action(
     devices = device_registry.async_get(hass)
 
     if domain == "media_player":
-        if entity_id != profile.get("media_player") or action not in ALLOWED_MEDIA_ACTIONS:
+        if action not in ALLOWED_MEDIA_ACTIONS:
+            return None
+        mp_entry = entities.async_get(entity_id)
+        if mp_entry and (mp_entry.disabled_by or mp_entry.hidden_by):
+            return None
+        if not hass.states.get(entity_id) and entity_id != profile.get("media_player"):
             return None
         service_data: dict[str, Any] = {"entity_id": entity_id}
         if action == "volume_set":
             if not isinstance(value, (int, float)) or not (0 <= value <= 100):
                 return None
             service_data["volume_level"] = round(float(value) / 100.0, 2)
+        elif action == "volume_mute":
+            service_data["is_volume_muted"] = bool(value)
         return domain, action, service_data
 
     entry = entities.async_get(entity_id)
@@ -1040,6 +1325,7 @@ def _project_room(hass: Any, profile: dict[str, Any]) -> tuple[Any, dict[str, An
         "name": profile["name"],
         "area": area.name if area else profile["area"],
         "media_player": media_obj,
+        "media": build_media_summary(hass, entities, profile),
         "widgets": [],
         "scenes": [],
         "lights": [],

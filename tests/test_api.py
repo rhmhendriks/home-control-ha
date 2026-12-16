@@ -57,6 +57,11 @@ def _load_api_module():
     sys.modules["hcc_test_pkg.security"] = sec_mod
     sec_spec.loader.exec_module(sec_mod)
 
+    med_spec = importlib.util.spec_from_file_location("hcc_test_pkg.media", comp_dir / "media.py")
+    med_mod = importlib.util.module_from_spec(med_spec)
+    sys.modules["hcc_test_pkg.media"] = med_mod
+    med_spec.loader.exec_module(med_mod)
+
     api_spec = importlib.util.spec_from_file_location("hcc_test_pkg.api", comp_dir / "api.py")
     api_mod = importlib.util.module_from_spec(api_spec)
     sys.modules["hcc_test_pkg.api"] = api_mod
@@ -442,11 +447,14 @@ class DashboardAndActionTests(unittest.TestCase):
             # Unavailable water sensor with no stats stays None
             self.assertIsNone(circles["sensor.water_total"]["state"])
 
-            # HA Energy device_consumption auto-discovered & delta applied
-            self.assertEqual(len(energy["devices"]), 1)
-            self.assertEqual(energy["devices"][0]["id"], "sensor.device_a_kwh")
-            self.assertEqual(energy["devices"][0]["state"], "4.20")
-            self.assertTrue(energy["devices"][0]["favorite"])
+            # HA Energy device_consumption + auto-discovered power/gas/water meters
+            dev_ids = [d["id"] for d in energy["devices"]]
+            self.assertIn("sensor.device_a_kwh", dev_ids)
+            self.assertIn("sensor.p1_live_w", dev_ids)
+            self.assertIn("sensor.heater_live_w", dev_ids)
+            dev_a = next(d for d in energy["devices"] if d["id"] == "sensor.device_a_kwh")
+            self.assertEqual(dev_a["state"], "4.20")
+            self.assertTrue(dev_a["favorite"])
 
             # Flow diagram numbers match HA Energy Dashboard
             flow = energy["flow"]
@@ -474,6 +482,20 @@ class DashboardAndActionTests(unittest.TestCase):
             )
             self.assertEqual(dash_month["energy"]["flow"]["period"], "month")
             self.assertIn("day", [c[0] for c in calls])
+
+            # Empty circles auto-populate HomeWizard-style circles including live power from same P1 device
+            self.hass.entity_registry.entities["sensor.grid_import"].device_id = "dev_p1"
+            self.hass.entity_registry.entities["sensor.p1_live_w"].device_id = "dev_p1"
+            self.hass.states.entities["sensor.p1_live_w"].attributes["device_class"] = "power"
+            profile_auto = {**self.profile, "energy": {}}
+            dash_auto = asyncio.run(
+                api.async_build_dashboard(self.hass, profile_auto, period="day", stat_cache=cache, now_local=now)
+            )
+            auto_circles = dash_auto["energy"]["circles"]
+            self.assertEqual(len(auto_circles), 4)
+            self.assertEqual(auto_circles[0]["state"], "642")
+            self.assertEqual(auto_circles[0]["unit"], "W")
+            self.assertEqual(auto_circles[0]["scope"], "live")
         finally:
             for mod_name in (
                 "homeassistant.components.energy",
@@ -482,6 +504,48 @@ class DashboardAndActionTests(unittest.TestCase):
                 "homeassistant.components.recorder.statistics",
             ):
                 sys.modules.pop(mod_name, None)
+
+    def test_media_summary_radio_favorites_and_multi_speaker_actions(self) -> None:
+        """Verify lockscreen active media, speaker listing, Radio Browser favorites, and actions."""
+        media_mod = sys.modules["hcc_test_pkg.media"]
+        self.hass.entity_registry.entities["media_player.soundbar"] = FakeEntityEntry("media_player.soundbar")
+        self.hass.states.entities["media_player.soundbar"] = FakeState(
+            "media_player.soundbar", "idle", "Soundbar", {"volume_level": 0.3}
+        )
+        dash = api.build_dashboard(self.hass, self.profile)
+        media = dash["media"]
+        self.assertEqual(media["default_player"], "media_player.nest")
+        self.assertIsNotNone(media["active_player"])
+        self.assertEqual(media["active_player"]["id"], "media_player.nest")
+        self.assertEqual([p["id"] for p in media["players"]], ["media_player.nest", "media_player.soundbar"])
+
+        # Actions allowed on any enabled media_player (including mute, stop, next)
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "media_player.soundbar", "volume_mute", 1),
+            ("media_player", "volume_mute", {"entity_id": "media_player.soundbar", "is_volume_muted": True}),
+        )
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "media_player.soundbar", "media_stop"),
+            ("media_player", "media_stop", {"entity_id": "media_player.soundbar"}),
+        )
+
+        # Radio favorites toggle + catalog filtering
+        updated = media_mod.toggle_radio_favorite(
+            self.profile, "media-source://radio_browser/abc", "NPO Radio 2", "audio/mpeg"
+        )
+        self.assertEqual(len(updated["radio_favorites"]), 1)
+        cat = asyncio.run(
+            media_mod.async_get_media_catalog(
+                self.hass, self.hass.entity_registry, updated, "radio", "favorites", {}
+            )
+        )
+        self.assertEqual(len(cat["items"]), 1)
+        self.assertEqual(cat["items"][0]["name"], "NPO Radio 2")
+        self.assertTrue(cat["items"][0]["favorite"])
+
+        # Toggling again removes favorite
+        removed = media_mod.toggle_radio_favorite(updated, "media-source://radio_browser/abc")
+        self.assertEqual(removed["radio_favorites"], [])
 
 
 if __name__ == "__main__":
