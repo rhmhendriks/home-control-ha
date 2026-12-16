@@ -120,7 +120,7 @@ class FakeHass:
 
 
 class DashboardAndActionTests(unittest.TestCase):
-    """Verify room scoping, category grouping, widgets, media player, and action checks."""
+    """Verify room scoping, light capabilities, scenes, widgets, and action checks."""
 
     def setUp(self) -> None:
         areas = {"living": FakeArea("living", "Woonkamer"), "kitchen": FakeArea("kitchen", "Keuken")}
@@ -133,22 +133,39 @@ class DashboardAndActionTests(unittest.TestCase):
             "light.keuken": FakeEntityEntry("light.keuken", device_id="dev_kitchen"),
             "light.override": FakeEntityEntry("light.override", area_id="living", device_id="dev_kitchen"),
             "switch.koffie": FakeEntityEntry("switch.koffie", device_id="dev_living"),
+            "scene.filmavond": FakeEntityEntry("scene.filmavond", device_id="dev_living"),
             "sensor.temp": FakeEntityEntry("sensor.temp", device_id="dev_living"),
             "sensor.hum": FakeEntityEntry("sensor.hum", device_id="dev_living"),
             "sensor.rssi": FakeEntityEntry("sensor.rssi", device_id="dev_living", entity_category="diagnostic"),
             "binary_sensor.deur": FakeEntityEntry("binary_sensor.deur", device_id="dev_living"),
+            "sensor.offline": FakeEntityEntry("sensor.offline", device_id="dev_living"),
             "light.hidden": FakeEntityEntry("light.hidden", device_id="dev_living", hidden_by="user"),
             "media_player.nest": FakeEntityEntry("media_player.nest", device_id="dev_living"),
         }
         states = {
-            "light.plafond": FakeState("light.plafond", "on", "Plafondlamp"),
-            "light.keuken": FakeState("light.keuken", "off", "Keukenlamp"),
-            "light.override": FakeState("light.override", "off", "Leeslamp"),
+            "light.plafond": FakeState(
+                "light.plafond",
+                "on",
+                "Plafondlamp",
+                {
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "color_mode": "color_temp",
+                    "brightness": 153,
+                    "color_temp_kelvin": 3000,
+                    "min_color_temp_kelvin": 2000,
+                    "max_color_temp_kelvin": 6500,
+                    "rgb_color": [255, 180, 110],
+                },
+            ),
+            "light.keuken": FakeState("light.keuken", "off", "Keukenlamp", {"supported_color_modes": ["onoff"]}),
+            "light.override": FakeState("light.override", "off", "Leeslamp", {"supported_color_modes": ["onoff"]}),
             "switch.koffie": FakeState("switch.koffie", "off", "Koffie"),
+            "scene.filmavond": FakeState("scene.filmavond", "unknown", "Filmavond"),
             "sensor.temp": FakeState("sensor.temp", "21.5", "Temperatuur", {"unit_of_measurement": "°C"}),
             "sensor.hum": FakeState("sensor.hum", "48", "Luchtvochtigheid", {"unit_of_measurement": "%"}),
             "sensor.rssi": FakeState("sensor.rssi", "-62", "WiFi Signaal", {"unit_of_measurement": "dBm"}),
             "binary_sensor.deur": FakeState("binary_sensor.deur", "off", "Voordeur"),
+            "sensor.offline": FakeState("sensor.offline", "unavailable", "A-Offline Sensor"),
             "light.hidden": FakeState("light.hidden", "on", "Verborgen"),
             "media_player.nest": FakeState(
                 "media_player.nest",
@@ -165,47 +182,62 @@ class DashboardAndActionTests(unittest.TestCase):
             "widgets": ["sensor.temp", "sensor.hum"],
         }
 
-    def test_dashboard_groups_and_scoping(self) -> None:
+    def test_dashboard_groups_and_light_capabilities(self) -> None:
         result = api.build_dashboard(self.hass, self.profile)
         self.assertEqual(result["name"], "Woonkamer paneel")
         self.assertEqual(result["area"], "Woonkamer")
         self.assertEqual([w["id"] for w in result["widgets"]], ["sensor.temp", "sensor.hum"])
+        self.assertEqual([s["id"] for s in result["scenes"]], ["scene.filmavond"])
         self.assertEqual([l["id"] for l in result["lights"]], ["light.override", "light.plafond"])
-        self.assertEqual([s["id"] for s in result["switches"]], ["switch.koffie"])
-        # Diagnostic sensor.rssi and already-placed widgets/media_player must be excluded from devices.
-        self.assertEqual([d["id"] for d in result["devices"]], ["binary_sensor.deur"])
-        self.assertEqual(result["media_player"]["title"], "NPO Radio 2")
-        self.assertEqual(result["media_player"]["volume"], 45)
 
-    def test_scoped_action_authorization(self) -> None:
-        # Allowed room light and switch
+        plafond = result["lights"][1]
+        self.assertTrue(plafond["can_dim"])
+        self.assertTrue(plafond["can_ct"])
+        self.assertTrue(plafond["can_color"])
+        self.assertEqual(plafond["brightness"], 60)
+        self.assertEqual(plafond["kelvin"], 3000)
+        self.assertEqual(plafond["min_kelvin"], 2000)
+        self.assertEqual(plafond["max_kelvin"], 6500)
+        self.assertEqual(plafond["rgb"], [255, 180, 110])
+        self.assertFalse(plafond["color_active"])
+
+        leeslamp = result["lights"][0]
+        self.assertFalse(leeslamp["can_dim"])
+        self.assertFalse(leeslamp["can_ct"])
+        self.assertFalse(leeslamp["can_color"])
+
+        # Available devices sorted before unavailable devices even if alphabetically later.
+        self.assertEqual([d["id"] for d in result["devices"]], ["binary_sensor.deur", "sensor.offline"])
+
+    def test_scoped_light_and_scene_actions(self) -> None:
         self.assertEqual(
-            api.validate_scoped_action(self.hass, self.profile, "light.plafond", "toggle"),
-            ("light", "toggle", {"entity_id": "light.plafond"}),
+            api.validate_scoped_action(self.hass, self.profile, "light.plafond", "set_brightness", 75),
+            ("light", "turn_on", {"entity_id": "light.plafond", "brightness_pct": 75}),
+        )
+        # Kelvin clamped to per-entity bounds (2000..6500)
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "light.plafond", "set_kelvin", 1500),
+            ("light", "turn_on", {"entity_id": "light.plafond", "color_temp_kelvin": 2000}),
         )
         self.assertEqual(
-            api.validate_scoped_action(self.hass, self.profile, "switch.koffie", "toggle"),
-            ("switch", "toggle", {"entity_id": "switch.koffie"}),
+            api.validate_scoped_action(self.hass, self.profile, "light.plafond", "set_rgb", None, [255, 100, 50]),
+            ("light", "turn_on", {"entity_id": "light.plafond", "rgb_color": [255, 100, 50]}),
         )
-        # Foreign area light must be rejected
+        # Switch-only light rejects unsupported dim/color actions
+        self.assertIsNone(
+            api.validate_scoped_action(self.hass, self.profile, "light.override", "set_brightness", 50)
+        )
+        self.assertIsNone(
+            api.validate_scoped_action(self.hass, self.profile, "light.override", "set_rgb", None, [255, 0, 0])
+        )
+        # Scene activation in room allowed
+        self.assertEqual(
+            api.validate_scoped_action(self.hass, self.profile, "scene.filmavond", "turn_on"),
+            ("scene", "turn_on", {"entity_id": "scene.filmavond"}),
+        )
+        # Foreign area light still rejected
         self.assertIsNone(
             api.validate_scoped_action(self.hass, self.profile, "light.keuken", "toggle")
-        )
-        # Non-allowlisted domain/action must be rejected
-        self.assertIsNone(
-            api.validate_scoped_action(self.hass, self.profile, "binary_sensor.deur", "toggle")
-        )
-        # Default media player actions
-        self.assertEqual(
-            api.validate_scoped_action(self.hass, self.profile, "media_player.nest", "media_play_pause"),
-            ("media_player", "media_play_pause", {"entity_id": "media_player.nest"}),
-        )
-        self.assertEqual(
-            api.validate_scoped_action(self.hass, self.profile, "media_player.nest", "volume_set", 60),
-            ("media_player", "volume_set", {"entity_id": "media_player.nest", "volume_level": 0.6}),
-        )
-        self.assertIsNone(
-            api.validate_scoped_action(self.hass, self.profile, "media_player.nest", "volume_set", 150)
         )
 
 

@@ -20,9 +20,13 @@ MAX_ENTITIES = 64
 MAX_WIDGETS = 8
 MAX_BODY_BYTES = 2048
 
-ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off"}
+ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off", "set_brightness", "set_kelvin", "set_rgb"}
 ALLOWED_SWITCH_ACTIONS = {"toggle", "turn_on", "turn_off"}
+ALLOWED_SCENE_ACTIONS = {"turn_on"}
 ALLOWED_MEDIA_ACTIONS = {"media_play_pause", "volume_up", "volume_down", "volume_set"}
+
+COLOR_MODES = {"hs", "rgb", "rgbw", "rgbww", "xy"}
+DIM_MODES = {"brightness", "color_temp", "white"} | COLOR_MODES
 
 
 def json_no_store(data: dict[str, Any], status: int = 200) -> web.Response:
@@ -166,7 +170,7 @@ class DashboardView(BaseView):
     name = "api:home_control_center:dashboard"
 
     async def get(self, request: web.Request) -> web.Response:
-        """Fetch current widgets, media player, lights, switches, and devices for the display."""
+        """Fetch current widgets, media player, scenes, lights, switches, and devices."""
         bridge = current(self.hass)
         auth = bridge.authenticate(request) if bridge else None
         if not auth:
@@ -176,7 +180,7 @@ class DashboardView(BaseView):
 
 
 class ActionView(BaseView):
-    """Execute a scoped control action on a light, switch, or default media player."""
+    """Execute a scoped control action on a light, switch, scene, or default media player."""
 
     url = "/api/home_control_center/action"
     name = "api:home_control_center:action"
@@ -198,7 +202,9 @@ class ActionView(BaseView):
         if not isinstance(entity_id, str) or not isinstance(action, str):
             return json_no_store({"error": "invalid_request"}, 400)
 
-        service_call = validate_scoped_action(self.hass, profile, entity_id, action, data.get("value"))
+        service_call = validate_scoped_action(
+            self.hass, profile, entity_id, action, data.get("value"), data.get("rgb")
+        )
         if not service_call:
             return json_no_store({"error": "forbidden"}, 403)
 
@@ -233,7 +239,57 @@ def _is_primary_entity(entry: Any) -> bool:
     return True
 
 
-def _serialize_entity(hass: Any, entities: Any, entity_id: str, include_media: bool = False) -> dict[str, Any] | None:
+def _light_capabilities(state: Any) -> dict[str, Any]:
+    """Extract capability flags and live brightness/kelvin/RGB attributes for a light entity."""
+    attrs = state.attributes if state else {}
+    raw_modes = attrs.get("supported_color_modes") or []
+    modes = {str(m) for m in raw_modes}
+
+    can_dim = bool(modes & DIM_MODES)
+    can_ct = "color_temp" in modes
+    can_color = bool(modes & COLOR_MODES)
+
+    extra: dict[str, Any] = {
+        "can_dim": can_dim,
+        "can_ct": can_ct,
+        "can_color": can_color,
+    }
+    brightness = attrs.get("brightness")
+    if isinstance(brightness, (int, float)) and 0 <= brightness <= 255:
+        extra["brightness"] = max(1, int(round((float(brightness) / 255.0) * 100.0)))
+    elif state and state.state == "on" and can_dim:
+        extra["brightness"] = 100
+
+    min_k = attrs.get("min_color_temp_kelvin")
+    max_k = attrs.get("max_color_temp_kelvin")
+    cur_k = attrs.get("color_temp_kelvin")
+    if isinstance(min_k, (int, float)) and isinstance(max_k, (int, float)) and min_k < max_k:
+        extra["min_kelvin"] = int(round(min_k))
+        extra["max_kelvin"] = int(round(max_k))
+    if isinstance(cur_k, (int, float)) and cur_k > 0:
+        extra["kelvin"] = int(round(cur_k))
+
+    rgb = attrs.get("rgb_color")
+    if (
+        isinstance(rgb, (list, tuple))
+        and len(rgb) == 3
+        and all(isinstance(c, (int, float)) and 0 <= c <= 255 for c in rgb)
+    ):
+        extra["rgb"] = [int(round(rgb[0])), int(round(rgb[1])), int(round(rgb[2]))]
+
+    active_mode = attrs.get("color_mode")
+    if active_mode is not None:
+        extra["color_active"] = str(active_mode) in COLOR_MODES
+    return extra
+
+
+def _serialize_entity(
+    hass: Any,
+    entities: Any,
+    entity_id: str,
+    include_media: bool = False,
+    include_light: bool = False,
+) -> dict[str, Any] | None:
     """Serialize one entity into a compact, bounded representation."""
     entry = entities.async_get(entity_id)
     if entry and (entry.disabled_by or entry.hidden_by):
@@ -241,7 +297,11 @@ def _serialize_entity(hass: Any, entities: Any, entity_id: str, include_media: b
     state = hass.states.get(entity_id)
     if not entry and not state:
         return None
-    value = state.state if state and state.state not in ("unavailable", "unknown") else None
+    domain = entity_id.split(".", 1)[0]
+    if domain == "scene":
+        value: str | None = "ready"
+    else:
+        value = state.state if state and state.state not in ("unavailable", "unknown") else None
     name = (
         state.name
         if state and getattr(state, "name", None)
@@ -263,6 +323,8 @@ def _serialize_entity(hass: Any, entities: Any, entity_id: str, include_media: b
             obj["artist"] = artist[:96]
         if isinstance(volume, (int, float)) and 0.0 <= volume <= 1.0:
             obj["volume"] = int(round(volume * 100))
+    if include_light and state:
+        obj.update(_light_capabilities(state))
     return obj
 
 
@@ -272,6 +334,7 @@ def validate_scoped_action(
     entity_id: str,
     action: str,
     value: Any = None,
+    rgb: Any = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Verify that the entity belongs to the display profile and the action is allowlisted."""
     if "." not in entity_id:
@@ -297,14 +360,46 @@ def validate_scoped_action(
         return None
 
     if domain == "light" and action in ALLOWED_LIGHT_ACTIONS:
-        return domain, action, {"entity_id": entity_id}
+        if action in ("toggle", "turn_on", "turn_off"):
+            return domain, action, {"entity_id": entity_id}
+        state = hass.states.get(entity_id)
+        caps = _light_capabilities(state) if state else {}
+        if action == "set_brightness":
+            if not caps.get("can_dim") or not isinstance(value, (int, float)) or not (1 <= value <= 100):
+                return None
+            return domain, "turn_on", {"entity_id": entity_id, "brightness_pct": int(round(value))}
+        if action == "set_kelvin":
+            if not caps.get("can_ct") or not isinstance(value, (int, float)):
+                return None
+            min_k = caps.get("min_kelvin", 2000)
+            max_k = caps.get("max_kelvin", 6500)
+            kelvin = max(min_k, min(max_k, int(round(value))))
+            return domain, "turn_on", {"entity_id": entity_id, "color_temp_kelvin": kelvin}
+        if action == "set_rgb":
+            if (
+                not caps.get("can_color")
+                or not isinstance(rgb, list)
+                or len(rgb) != 3
+                or not all(isinstance(c, (int, float)) and 0 <= c <= 255 for c in rgb)
+            ):
+                return None
+            return domain, "turn_on", {
+                "entity_id": entity_id,
+                "rgb_color": [int(round(rgb[0])), int(round(rgb[1])), int(round(rgb[2]))],
+            }
+        return None
+
     if domain == "switch" and action in ALLOWED_SWITCH_ACTIONS:
         return domain, action, {"entity_id": entity_id}
+
+    if domain == "scene" and action in ALLOWED_SCENE_ACTIONS:
+        return domain, action, {"entity_id": entity_id}
+
     return None
 
 
 def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Project a display profile's area entities, widgets, and default media player."""
+    """Project a display profile's area entities, widgets, scenes, and default media player."""
     entities = entity_registry.async_get(hass)
     devices = device_registry.async_get(hass)
     areas = area_registry.async_get(hass)
@@ -318,6 +413,7 @@ def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
         "area": area.name if area else profile["area"],
         "media_player": media_obj,
         "widgets": [],
+        "scenes": [],
         "lights": [],
         "switches": [],
         "devices": [],
@@ -340,15 +436,26 @@ def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
             continue
         if _effective_area(entry, devices) != profile["area"]:
             continue
-        obj = _serialize_entity(hass, entities, entry.entity_id)
+        domain = entry.entity_id.split(".", 1)[0]
+        obj = _serialize_entity(
+            hass, entities, entry.entity_id, include_light=(domain == "light")
+        )
         if obj:
-            candidates.append((entry.entity_id.split(".", 1)[0], obj))
+            candidates.append((domain, obj))
 
-    candidates.sort(key=lambda pair: (pair[1]["name"].lower(), pair[1]["id"]))
+    # Sort available entities first, then alphabetically by friendly name.
+    candidates.sort(key=lambda pair: (pair[1]["state"] is None, pair[1]["name"].lower(), pair[1]["id"]))
     for domain, obj in candidates:
         if len(used) >= MAX_ENTITIES:
             break
-        group = "lights" if domain == "light" else "switches" if domain == "switch" else "devices"
+        if domain == "light":
+            group = "lights"
+        elif domain == "switch":
+            group = "switches"
+        elif domain == "scene":
+            group = "scenes"
+        else:
+            group = "devices"
         result[group].append(obj)
         used.add(obj["id"])
 
