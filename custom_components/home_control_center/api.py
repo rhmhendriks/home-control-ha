@@ -16,11 +16,13 @@ from homeassistant.helpers import area_registry, device_registry, entity_registr
 
 from .media import (
     ALLOWED_MEDIA_ACTIONS,
+    DEFAULT_PAGE_SIZE,
     RADIO_COUNTRIES,
     async_get_cover_art_rgb565,
     async_get_media_catalog,
     async_play_media,
     build_media_summary,
+    lookup_cached_radio_thumb,
     register_art,
     toggle_radio_favorite,
 )
@@ -240,6 +242,15 @@ class MediaCatalogView(BaseView):
             filt = "all"
         raw_country = request.query.get("country", "NL") if hasattr(request, "query") else "NL"
         country = raw_country.upper() if raw_country and raw_country.upper() in RADIO_COUNTRIES else "NL"
+        try:
+            page = int(request.query.get("page", "1")) if hasattr(request, "query") else 1
+        except ValueError:
+            page = 1
+        try:
+            page_size = int(request.query.get("page_size", str(DEFAULT_PAGE_SIZE))) if hasattr(request, "query") else DEFAULT_PAGE_SIZE
+        except ValueError:
+            page_size = DEFAULT_PAGE_SIZE
+        query = request.query.get("q", "") if hasattr(request, "query") else ""
         entities = entity_registry.async_get(self.hass)
         payload = await async_get_media_catalog(
             self.hass,
@@ -250,6 +261,9 @@ class MediaCatalogView(BaseView):
             bridge.radio_cache,
             country=country,
             art_urls=bridge.art_urls,
+            page=page,
+            page_size=page_size,
+            query=query,
         )
         return json_no_store(payload)
 
@@ -329,7 +343,11 @@ class ActionView(BaseView):
             if not isinstance(media_id, str) or not media_id or len(media_id) > 192:
                 return json_no_store({"error": "invalid_request"}, 400)
             art_key = data.get("art") if isinstance(data.get("art"), str) else None
-            art_ref = bridge.art_urls.get(art_key) if art_key else None
+            art_ref = (
+                bridge.art_urls.get(art_key)
+                if art_key
+                else lookup_cached_radio_thumb(bridge.radio_cache, media_id)
+            )
             updated = toggle_radio_favorite(
                 profile,
                 media_id,

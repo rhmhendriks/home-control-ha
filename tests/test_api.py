@@ -529,22 +529,87 @@ class DashboardAndActionTests(unittest.TestCase):
             ("media_player", "media_stop", {"entity_id": "media_player.soundbar"}),
         )
 
-        # Radio favorites toggle + catalog filtering
+        # Radio favorites toggle + server-side pagination + logo only on favorites
+        radio_cache = {
+            "radio:NL": (
+                9999999999.0,
+                [
+                    {
+                        "id": f"media-source://radio_browser/{n}",
+                        "name": f"NL Zender {n}",
+                        "type": "music",
+                        "thumb": f"https://example.com/logo{n}.png",
+                    }
+                    for n in range(1, 26)
+                ],
+            )
+        }
+        art_urls_rad: dict[str, str] = {}
+        page2 = asyncio.run(
+            media_mod.async_get_media_catalog(
+                self.hass,
+                self.hass.entity_registry,
+                self.profile,
+                "radio",
+                "all",
+                radio_cache,
+                country="NL",
+                art_urls=art_urls_rad,
+                page=2,
+                page_size=10,
+            )
+        )
+        self.assertEqual(page2["page"], 2)
+        self.assertEqual(page2["total_pages"], 3)
+        self.assertEqual(page2["total_items"], 25)
+        self.assertEqual(len(page2["items"]), 10)
+        # Full country list intentionally omits logos
+        self.assertNotIn("art", page2["items"][0])
+
+        # Search across all country stations via ?q=
+        searched = asyncio.run(
+            media_mod.async_get_media_catalog(
+                self.hass,
+                self.hass.entity_registry,
+                self.profile,
+                "radio",
+                "all",
+                radio_cache,
+                country="NL",
+                query="zender 2",
+                page=1,
+                page_size=10,
+            )
+        )
+        # Matches "NL Zender 2" and "NL Zender 20..25" -> 7 matches
+        self.assertEqual(searched["total_items"], 7)
+        self.assertEqual(searched["query"], "zender 2")
+
+        # Starring a station looks up its logo from radio_cache and serves art in favorites
+        found_thumb = media_mod.lookup_cached_radio_thumb(radio_cache, "media-source://radio_browser/1")
+        self.assertEqual(found_thumb, "https://example.com/logo1.png")
         updated = media_mod.toggle_radio_favorite(
-            self.profile, "media-source://radio_browser/abc", "NPO Radio 2", "audio/mpeg"
+            self.profile, "media-source://radio_browser/1", "NL Zender 1", "music", art_ref=found_thumb
         )
         self.assertEqual(len(updated["radio_favorites"]), 1)
         cat = asyncio.run(
             media_mod.async_get_media_catalog(
-                self.hass, self.hass.entity_registry, updated, "radio", "favorites", {}
+                self.hass,
+                self.hass.entity_registry,
+                updated,
+                "radio",
+                "favorites",
+                radio_cache,
+                art_urls=art_urls_rad,
             )
         )
         self.assertEqual(len(cat["items"]), 1)
-        self.assertEqual(cat["items"][0]["name"], "NPO Radio 2")
+        self.assertEqual(cat["items"][0]["name"], "NL Zender 1")
         self.assertTrue(cat["items"][0]["favorite"])
+        self.assertIn("art", cat["items"][0])
 
         # Toggling again removes favorite
-        removed = media_mod.toggle_radio_favorite(updated, "media-source://radio_browser/abc")
+        removed = media_mod.toggle_radio_favorite(updated, "media-source://radio_browser/1")
         self.assertEqual(removed["radio_favorites"], [])
 
         # Spotify URI normalization + Spotify Connect select_source & art key registration

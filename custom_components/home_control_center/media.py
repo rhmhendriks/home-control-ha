@@ -13,7 +13,8 @@ _LOGGER = logging.getLogger(__name__)
 
 MAX_MEDIA_PLAYERS = 16
 MAX_MEDIA_CATALOG = 24
-MAX_RADIO_FAVORITES = 24
+DEFAULT_PAGE_SIZE = 10
+MAX_RADIO_FAVORITES = 48
 MAX_ART_BYTES = 2 * 1024 * 1024
 ART_SIZE = 80
 RADIO_CACHE_TTL = 600.0
@@ -374,31 +375,22 @@ async def _async_browse_radio_browser(
     hass: Any,
     country: str,
     radio_cache: dict[str, tuple[float, list[dict[str, Any]]]],
-    art_urls: dict[str, str] | None = None,
 ) -> tuple[bool, str, list[dict[str, Any]]]:
-    """Fetch stations for a country (default NL) from Home Assistant's Radio Browser integration."""
+    """Fetch ALL working stations for a country (default NL) from HA's Radio Browser."""
     code = country.upper() if country and country.upper() in RADIO_COUNTRIES else "NL"
     cache_key = f"radio:{code}"
     now_mono = time.monotonic()
     if cache_key in radio_cache:
         ts, cached_items = radio_cache[cache_key]
         if now_mono - ts < RADIO_CACHE_TTL:
-            out = []
-            for st in cached_items:
-                item = {**st}
-                if st.get("thumb"):
-                    ak = register_art(art_urls, st["thumb"])
-                    if ak:
-                        item["art"] = ak
-                out.append(item)
             label = "Populair" if code == "POPULAR" else f"Radio Browser ({code})"
-            return True, label, out
+            return True, label, cached_items
 
     stations: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_names: set[str] = set()
 
-    # Path 1: Direct HA Radio Browser integration client (entry.runtime_data), fast & exact country filtering.
+    # Path 1: Direct HA Radio Browser integration client (entry.runtime_data), full country list.
     try:
         entries = (
             hass.config_entries.async_entries("radio_browser")
@@ -428,7 +420,7 @@ async def _async_browse_radio_browser(
                 "hide_broken": True,
                 "order": Order.VOTES,
                 "reverse": True,
-                "limit": 50,
+                "limit": 1000 if code != "POPULAR" else 200,
             }
             if code != "POPULAR":
                 kwargs["filter_by"] = FilterBy.COUNTRY_CODE_EXACT
@@ -445,23 +437,18 @@ async def _async_browse_radio_browser(
                 seen_ids.add(cid)
                 seen_names.add(title.lower())
                 thumb = str(getattr(st, "favicon", "") or "").strip()
-                entry_obj: dict[str, Any] = {
-                    "id": cid[:192],
-                    "name": title[:96],
-                    "type": "music",
-                    "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
-                }
-                if entry_obj["thumb"]:
-                    ak = register_art(art_urls, entry_obj["thumb"])
-                    if ak:
-                        entry_obj["art"] = ak
-                stations.append(entry_obj)
-                if len(stations) >= 32:
-                    break
+                stations.append(
+                    {
+                        "id": cid[:192],
+                        "name": title[:96],
+                        "type": "music",
+                        "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
+                    }
+                )
     except Exception:  # noqa: BLE001
         _LOGGER.warning("Direct Radio Browser client query failed for %s; falling back to media_source", code, exc_info=True)
 
-    # Path 2: Fallback via HA media_source.async_browse_media (browsing /country first to discover exact URI).
+    # Path 2: Fallback via HA media_source.async_browse_media.
     if not stations:
         try:
             from homeassistant.components import media_source  # noqa: PLC0415
@@ -488,19 +475,14 @@ async def _async_browse_radio_browser(
                     continue
                 seen_ids.add(cid)
                 seen_names.add(title.lower())
-                entry_obj = {
-                    "id": cid[:192],
-                    "name": title[:96],
-                    "type": ctype[:48],
-                    "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
-                }
-                if entry_obj["thumb"]:
-                    ak = register_art(art_urls, entry_obj["thumb"])
-                    if ak:
-                        entry_obj["art"] = ak
-                stations.append(entry_obj)
-                if len(stations) >= 32:
-                    break
+                stations.append(
+                    {
+                        "id": cid[:192],
+                        "name": title[:96],
+                        "type": ctype[:48],
+                        "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
+                    }
+                )
         except Exception:  # noqa: BLE001
             _LOGGER.warning("Radio Browser media_source browse failed for %s", code, exc_info=True)
 
@@ -510,6 +492,18 @@ async def _async_browse_radio_browser(
     radio_cache[cache_key] = (now_mono, stations)
     label = "Populair" if code == "POPULAR" else f"Radio Browser ({code})"
     return True, label, stations
+
+
+def lookup_cached_radio_thumb(
+    radio_cache: dict[str, tuple[float, list[dict[str, Any]]]],
+    media_id: str,
+) -> str | None:
+    """Find a station's logo URL from the in-memory Radio Browser cache when starring a favorite."""
+    for _ts, stations in radio_cache.values():
+        for st in stations:
+            if st.get("id") == media_id and st.get("thumb"):
+                return str(st["thumb"])
+    return None
 
 
 async def _async_browse_spotify(
@@ -562,20 +556,25 @@ async def _async_browse_spotify(
                 "name": title[:96],
                 "type": ctype[:48],
                 "favorite": False,
+                "thumb": thumb[:256] if thumb.startswith(("http://", "https://")) else "",
             }
-            if thumb.startswith(("http://", "https://")):
-                ak = register_art(art_urls, thumb)
-                if ak:
-                    item_obj["art"] = ak
             items.append(item_obj)
-            if len(items) >= MAX_MEDIA_CATALOG:
-                break
         if items:
             break
 
     if not items:
         return True, "Geen Spotify-afspeellijsten gevonden.", []
-    return True, "Spotify", items
+    return True, f"Spotify · {len(items)} afspeellijsten", items
+
+
+def _paginate(items: list[dict[str, Any]], page: int, page_size: int) -> tuple[int, int, int, list[dict[str, Any]]]:
+    """Slice a list into a 1-based page and return (page, total_pages, total_items, page_slice)."""
+    ps = max(1, min(MAX_MEDIA_CATALOG, page_size))
+    total_items = len(items)
+    total_pages = max(1, (total_items + ps - 1) // ps)
+    cur_page = max(1, min(total_pages, page))
+    start = (cur_page - 1) * ps
+    return cur_page, total_pages, total_items, items[start : start + ps]
 
 
 async def async_get_media_catalog(
@@ -587,17 +586,44 @@ async def async_get_media_catalog(
     radio_cache: dict[str, tuple[float, list[dict[str, Any]]]],
     country: str = "NL",
     art_urls: dict[str, str] | None = None,
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    query: str = "",
 ) -> dict[str, Any]:
-    """Return playable Radio Browser (country-filtered) or Spotify items with cover art keys."""
+    """Return paginated Radio Browser (no logos for full country list, logos for favorites) or Spotify items."""
+    q_clean = query.strip()[:64] if isinstance(query, str) else ""
+    q_low = q_clean.lower()
+
     if source == "spotify":
-        ready, msg, items = await _async_browse_spotify(hass, entities, art_urls=art_urls)
+        ready, msg, all_items = await _async_browse_spotify(hass, entities, art_urls=art_urls)
+        if q_low:
+            all_items = [it for it in all_items if q_low in it["name"].lower()]
+        cur_p, tot_p, tot_n, page_slice = _paginate(all_items, page, page_size)
+        out_items = []
+        for it in page_slice:
+            obj: dict[str, Any] = {
+                "id": it["id"],
+                "name": it["name"],
+                "type": it["type"],
+                "favorite": False,
+            }
+            if it.get("thumb"):
+                ak = register_art(art_urls, it["thumb"])
+                if ak:
+                    obj["art"] = ak
+            out_items.append(obj)
         return {
             "source": "spotify",
             "filter": "all",
             "country": "NL",
+            "query": q_clean,
+            "page": cur_p,
+            "page_size": max(1, min(MAX_MEDIA_CATALOG, page_size)),
+            "total_pages": tot_p,
+            "total_items": tot_n,
             "ready": ready,
             "message": msg,
-            "items": items,
+            "items": out_items,
         }
 
     code = country.upper() if country and country.upper() in RADIO_COUNTRIES else "NL"
@@ -609,8 +635,12 @@ async def async_get_media_catalog(
     fav_ids = {item["id"] for item in fav_list}
 
     if filter_mode == "favorites":
+        filtered_favs = (
+            [f for f in fav_list if q_low in str(f.get("name", "")).lower()] if q_low else fav_list
+        )
+        cur_p, tot_p, tot_n, page_slice = _paginate(filtered_favs, page, page_size)
         items = []
-        for item in fav_list[:MAX_MEDIA_CATALOG]:
+        for item in page_slice:
             out_it: dict[str, Any] = {
                 "id": item["id"][:192],
                 "name": str(item.get("name") or item["id"])[:96],
@@ -623,46 +653,53 @@ async def async_get_media_catalog(
                     out_it["art"] = ak
             items.append(out_it)
         msg = (
-            f"{len(items)} favoriete zender(s)"
-            if items
-            else "Nog geen favorieten — tik op ☆ bij 'Alles' om zenders toe te voegen."
+            f"{tot_n} favoriete zender(s)"
+            if tot_n
+            else "Nog geen favorieten — tik op ☆ bij 'Zenders' om zenders toe te voegen."
         )
         return {
             "source": "radio",
             "filter": "favorites",
             "country": code,
+            "query": q_clean,
+            "page": cur_p,
+            "page_size": max(1, min(MAX_MEDIA_CATALOG, page_size)),
+            "total_pages": tot_p,
+            "total_items": tot_n,
             "ready": True,
             "message": msg,
             "items": items,
         }
 
-    ready, msg, catalog = await _async_browse_radio_browser(
-        hass, code, radio_cache, art_urls=art_urls
-    )
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for st in catalog:
-        if st["id"] in seen:
-            continue
-        seen.add(st["id"])
-        out_st: dict[str, Any] = {
+    # Full country station list: server-side searched & paginated, intentionally omitting logos.
+    ready, label, catalog = await _async_browse_radio_browser(hass, code, radio_cache)
+    filtered = [st for st in catalog if q_low in st["name"].lower()] if q_low else catalog
+    cur_p, tot_p, tot_n, page_slice = _paginate(filtered, page, page_size)
+    out_stations = [
+        {
             "id": st["id"],
             "name": st["name"],
             "type": st["type"],
             "favorite": st["id"] in fav_ids,
         }
-        if st.get("art"):
-            out_st["art"] = st["art"]
-        merged.append(out_st)
-        if len(merged) >= MAX_MEDIA_CATALOG:
-            break
+        for st in page_slice
+    ]
+    if q_clean:
+        msg = f"{label} · {tot_n} resultaten voor '{q_clean}'"
+    else:
+        msg = f"{label} · {tot_n} zenders" if ready and tot_n else label
     return {
         "source": "radio",
         "filter": "all",
         "country": code,
+        "query": q_clean,
+        "page": cur_p,
+        "page_size": max(1, min(MAX_MEDIA_CATALOG, page_size)),
+        "total_pages": tot_p,
+        "total_items": tot_n,
         "ready": ready,
         "message": msg,
-        "items": merged,
+        "items": out_stations,
     }
 
 
