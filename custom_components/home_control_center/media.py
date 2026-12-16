@@ -103,16 +103,17 @@ async def async_get_cover_art_rgb565(
                 _LOGGER.debug("Entity media image read failed for %s", entity_id, exc_info=True)
     elif ref.startswith(("https://", "http://")):
         try:
+            import aiohttp  # noqa: PLC0415
             from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
 
             session = async_get_clientsession(hass)
-            async with session.get(ref, timeout=5) as resp:
+            async with session.get(ref, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                 if resp.status == 200:
                     data = await resp.content.read(MAX_ART_BYTES + 1)
                     if 0 < len(data) <= MAX_ART_BYTES:
                         raw = data
         except Exception:  # noqa: BLE001
-            _LOGGER.debug("External cover art fetch failed for %s", ref, exc_info=True)
+            _LOGGER.warning("External cover art fetch failed for %s", ref, exc_info=True)
 
     if not raw:
         return None
@@ -405,7 +406,7 @@ async def _async_browse_radio_browser(
                         break
 
         if radios_client is not None:
-            from radios import Order  # noqa: PLC0415
+            from radios import FilterBy, Order  # noqa: PLC0415
 
             kwargs: dict[str, Any] = {
                 "hide_broken": True,
@@ -414,7 +415,8 @@ async def _async_browse_radio_browser(
                 "limit": 50,
             }
             if code != "POPULAR":
-                kwargs["country_code"] = code
+                kwargs["filter_by"] = FilterBy.COUNTRY_CODE_EXACT
+                kwargs["filter_term"] = code
             raw_stations = await radios_client.stations(**kwargs)
             for st in raw_stations or []:
                 uuid = str(getattr(st, "uuid", "") or "")
