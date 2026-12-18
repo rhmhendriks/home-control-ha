@@ -236,8 +236,8 @@ class DashboardAndActionTests(unittest.TestCase):
         self.assertFalse(leeslamp["can_ct"])
         self.assertFalse(leeslamp["can_color"])
 
-        # Available devices sorted before unavailable devices even if alphabetically later.
-        self.assertEqual([d["id"] for d in result["devices"]], ["binary_sensor.deur", "sensor.offline"])
+        # Available sensors sorted before unavailable sensors even if alphabetically later.
+        self.assertEqual([d["id"] for d in result["sensors"]], ["binary_sensor.deur", "sensor.offline"])
 
     def test_scoped_light_and_scene_actions(self) -> None:
         self.assertEqual(
@@ -780,10 +780,10 @@ class DashboardAndActionTests(unittest.TestCase):
         )
         self.assertIsNone(err)
         self.assertEqual(saved["token_hash"], "super-secret-hash")
-        self.assertEqual(saved["display"], {"rotation": 90, "brightness": 85, "idle_timeout_s": 120})
+        self.assertEqual(saved["display"], {"rotation": 90, "brightness": 85, "idle_timeout_s": 120, "timezone": "Europe/Amsterdam"})
 
         dash = api.build_dashboard(self.hass, saved)
-        self.assertEqual(dash["display"], {"rotation": 90, "brightness": 85, "idle_timeout_s": 120})
+        self.assertEqual(dash["display"], {"rotation": 90, "brightness": 85, "idle_timeout_s": 120, "timezone": "Europe/Amsterdam"})
         energy = dash["energy"]
         self.assertEqual(energy["layout"], "hero_center")
         # Hero turns green on export (-1250 W / 5000 W = 25%)
@@ -805,7 +805,7 @@ class DashboardAndActionTests(unittest.TestCase):
 
         # Display-originated settings sync validation
         synced = api.update_display_settings(saved, {"rotation": 270, "brightness": 60})
-        self.assertEqual(synced["display"], {"rotation": 270, "brightness": 60, "idle_timeout_s": 120})
+        self.assertEqual(synced["display"], {"rotation": 270, "brightness": 60, "idle_timeout_s": 120, "timezone": "Europe/Amsterdam"})
         self.assertIsNone(api.update_display_settings(saved, {"rotation": 45}))
 
         # Admin config payload must never leak token_hash
@@ -988,6 +988,62 @@ class DashboardAndActionTests(unittest.TestCase):
         res = asyncio.run(feat.async_run_assist(self.hass, self.profile, "Zet alle lampen uit"))
         self.assertTrue(res["ok"])
         self.assertEqual(res["reply"], "Alle lampen zijn uit.")
+
+    def test_alarm_user_pins_one_time_temporary_and_room_categories(self) -> None:
+        """Verify mandatory 6-10 digit PINs, one-time disarm+rearm cycle, temp range, and room categorization."""
+        feat = sys.modules["hcc_test_pkg.features"]
+
+        # Reject < 6 or > 10 digit or non-numeric PINs
+        self.assertIsNone(feat.create_alarm_user("Te kort", "12345")[0])
+        self.assertIsNone(feat.create_alarm_user("Te lang", "12345678901")[0])
+        self.assertIsNone(feat.create_alarm_user("Letters", "123abc")[0])
+
+        # Permanent user
+        u_perm, err = feat.create_alarm_user("Ronald", "123456", "permanent")
+        self.assertIsNone(err)
+        self.assertNotIn("pin_hash", feat.sanitize_alarm_users([u_perm])[0])
+
+        # One-time user: disarm -> allowed (disarmed), re-arm -> allowed (used), next disarm -> rejected
+        u_once, err = feat.create_alarm_user("Gast", "654321", "once")
+        self.assertIsNone(err)
+        m1, users_after1, e1 = feat.verify_and_consume_alarm_pin([u_once], "654321", "alarm_disarm")
+        self.assertIsNone(e1)
+        self.assertEqual(users_after1[0]["once_stage"], "disarmed")
+        m2, users_after2, e2 = feat.verify_and_consume_alarm_pin(users_after1, "654321", "alarm_arm_away")
+        self.assertIsNone(e2)
+        self.assertEqual(users_after2[0]["once_stage"], "used")
+        m3, _, e3 = feat.verify_and_consume_alarm_pin(users_after2, "654321", "alarm_disarm")
+        self.assertIsNone(m3)
+        self.assertIsNotNone(e3)
+
+        # Temporary user: time window enforced
+        u_temp, err = feat.create_alarm_user(
+            "Monteur", "11223344", "temporary", "2026-12-18T10:00:00+00:00", "2026-12-18T14:00:00+00:00"
+        )
+        self.assertIsNone(err)
+        _, _, err_early = feat.verify_and_consume_alarm_pin(
+            [u_temp], "11223344", "alarm_disarm", datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc)
+        )
+        self.assertIsNotNone(err_early)
+        _, _, err_ok = feat.verify_and_consume_alarm_pin(
+            [u_temp], "11223344", "alarm_disarm", datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+        )
+        self.assertIsNone(err_ok)
+        _, _, err_late = feat.verify_and_consume_alarm_pin(
+            [u_temp], "11223344", "alarm_disarm", datetime(2026, 12, 18, 15, 0, tzinfo=timezone.utc)
+        )
+        self.assertIsNotNone(err_late)
+
+        # Room categorization: energy sensors, room media, outlets vs switches, sensors
+        self.hass.entity_registry.entities["sensor.plug_w"] = FakeEntityEntry("sensor.plug_w", area_id="living")
+        self.hass.states.entities["sensor.plug_w"] = FakeState(
+            "sensor.plug_w", "42", "TV vermogen", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        self.hass.entity_registry.entities["switch.tv_plug"] = FakeEntityEntry("switch.tv_plug", area_id="living")
+        self.hass.states.entities["switch.tv_plug"] = FakeState("switch.tv_plug", "on", "TV stekker", {"device_class": "outlet"})
+        dash = api.build_dashboard(self.hass, self.profile)
+        self.assertIn("sensor.plug_w", [x["id"] for x in dash["energy_sensors"]])
+        self.assertIn("switch.tv_plug", [x["id"] for x in dash["outlets"]])
 
 
 if __name__ == "__main__":

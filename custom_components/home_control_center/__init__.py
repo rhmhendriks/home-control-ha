@@ -10,7 +10,7 @@ from .api import Bridge
 DOMAIN = "home_control_center"
 PANEL_URL_PATH = "home-control-center"
 PANEL_STATIC_URL = "/home_control_center_static"
-PANEL_VERSION = "0.3.0"
+PANEL_VERSION = "0.4.0"
 
 _LOGGER = logging.getLogger(__name__)
 

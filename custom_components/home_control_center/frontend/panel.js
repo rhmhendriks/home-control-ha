@@ -96,6 +96,9 @@ class HomeControlCenterPanel extends HTMLElement {
     this._otaLoading = false;
     this._otaBusy = false;
     this._otaPollTimer = null;
+    this._alarmUsers = null;
+    this._alarmBusy = false;
+    this._alarmNewKind = "permanent";
   }
 
   disconnectedCallback() {
@@ -160,6 +163,33 @@ class HomeControlCenterPanel extends HTMLElement {
       this._showToast(`Laden mislukt: ${err?.message || err}`, true);
     } finally {
       this._loading = false;
+      this._render();
+    }
+  }
+
+  async _loadAlarmUsers() {
+    if (!this._hass) return;
+    try {
+      const res = await this._hass.callApi("GET", "home_control_center/admin/alarm_users");
+      this._alarmUsers = res.users || [];
+      this._render();
+    } catch (_) {
+      this._alarmUsers = [];
+    }
+  }
+
+  async _alarmUserAction(payload) {
+    if (!this._hass) return;
+    this._alarmBusy = true;
+    this._render();
+    try {
+      const res = await this._hass.callApi("POST", "home_control_center/admin/alarm_users", payload);
+      this._alarmUsers = res.users || [];
+      this._showToast(payload.action === "delete" ? "Alarmgebruiker verwijderd." : "Alarmgebruiker toegevoegd.");
+    } catch (err) {
+      this._showToast(err?.body?.message || err?.message || "Actie mislukt", true);
+    } finally {
+      this._alarmBusy = false;
       this._render();
     }
   }
@@ -1298,6 +1328,18 @@ class HomeControlCenterPanel extends HTMLElement {
             </div>
           </div>
 
+          <div class="field">
+            <label>Tijdzone (synct met scherm)</label>
+            <select id="in-timezone">
+              ${["Europe/Amsterdam", "Europe/Brussels", "Europe/Berlin", "Europe/Paris", "Europe/London", "UTC"]
+                .map(
+                  (tz) =>
+                    `<option value="${tz}" ${(d.display?.timezone || "Europe/Amsterdam") === tz ? "selected" : ""}>${tz}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+
           <div class="field" style="margin-top:20px;">
             <label>Favoriete radiozenders (op scherm opgeslagen)</label>
             <div class="chip-list">
@@ -1602,6 +1644,8 @@ class HomeControlCenterPanel extends HTMLElement {
       this._tab = el.getAttribute("data-tab");
       if (this._tab === "ota" && !this._ota && !this._otaLoading) {
         this._loadOta(false);
+      } else if (this._tab === "modules" && this._alarmUsers === null) {
+        this._loadAlarmUsers();
       } else {
         this._render();
       }
@@ -1661,6 +1705,10 @@ class HomeControlCenterPanel extends HTMLElement {
     on("#in-timeout", "change", (e) => {
       this._draft.display.idle_timeout_s = Math.max(15, Math.min(600, Number(e.target.value) || 60));
       this._markDirty();
+    });
+    on("#in-timezone", "change", (e) => {
+      this._draft.display.timezone = e.target.value;
+      this._markDirty(false);
     });
     onAll("[data-del-radio]", "click", (_, el) => {
       this._profileAction("remove_radio_favorite", { media_id: el.getAttribute("data-del-radio") });
@@ -1934,6 +1982,27 @@ class HomeControlCenterPanel extends HTMLElement {
       this._markDirty();
     });
 
+    // Alarm user PIN management bindings
+    on("#in-alarm-kind", "change", (e) => {
+      this._alarmNewKind = e.target.value;
+      this._render();
+    });
+    on("#btn-add-alarm-user", "click", () => {
+      const name = (this.shadowRoot.querySelector("#in-alarm-name")?.value || "").trim();
+      const pin = (this.shadowRoot.querySelector("#in-alarm-pin")?.value || "").trim();
+      const kind = this._alarmNewKind || "permanent";
+      const valid_from = this.shadowRoot.querySelector("#in-alarm-from")?.value || "";
+      const valid_until = this.shadowRoot.querySelector("#in-alarm-until")?.value || "";
+      if (!name || !/^\d{6,10}$/.test(pin)) {
+        this._showToast("Vul een naam en een pincode van 6 tot 10 cijfers in.", true);
+        return;
+      }
+      this._alarmUserAction({ action: "add", name, pin, kind, valid_from, valid_until });
+    });
+    onAll("[data-del-alarm-user]", "click", (_, el) => {
+      this._alarmUserAction({ action: "delete", id: el.getAttribute("data-del-alarm-user") });
+    });
+
     // OTA tab bindings
     on("#btn-ota-check", "click", () => this._loadOta(true));
     on("#btn-ota-save", "click", () => {
@@ -2077,6 +2146,69 @@ class HomeControlCenterPanel extends HTMLElement {
                 </div>`
               : ""
           }
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">🔐 Alarm-gebruikers &amp; Pincodes (verplicht 6–10 cijfers)</h3>
+            <div class="card-sub">Beheer vaste codes, eenmalige codes (1× uitzetten + weer aanzetten) en tijdelijke codes met geldigheidsperiode voor Ring &amp; Tuya alarm.</div>
+          </div>
+        </div>
+        <div style="margin-bottom:14px;">
+          ${
+            (this._alarmUsers || []).length === 0
+              ? `<div style="font-size:12px;opacity:0.7;">Nog geen alarmgebruikers ingesteld. Voeg hieronder een gebruiker toe met een 6–10 cijferige code.</div>`
+              : (this._alarmUsers || [])
+                  .map((u) => {
+                    const kindLabel =
+                      u.kind === "once"
+                        ? u.once_stage === "used"
+                          ? "Eenmalig (verbruikt)"
+                          : u.once_stage === "disarmed"
+                            ? "Eenmalig (uitgeschakeld, 1× aan nog over)"
+                            : "Eenmalig (klaar)"
+                        : u.kind === "temporary"
+                          ? `Tijdelijk (${(u.valid_from || "").slice(0, 16).replace("T", " ")} → ${(u.valid_until || "").slice(0, 16).replace("T", " ")})`
+                          : "Vast";
+                    return `
+                      <div class="row" style="justify-content:space-between;padding:8px 12px;border:1px solid var(--divider-color,rgba(255,255,255,0.1));border-radius:10px;margin-bottom:8px;">
+                        <div class="row">
+                          <strong>${esc(u.name)}</strong>
+                          <span class="badge ${u.kind === "once" && u.once_stage === "used" ? "warn" : "ok"}">${esc(kindLabel)}</span>
+                        </div>
+                        <button class="btn btn-sm btn-danger" data-del-alarm-user="${esc(u.id)}">Verwijder</button>
+                      </div>`;
+                  })
+                  .join("")
+          }
+        </div>
+        <div class="ring-item">
+          <div class="row" style="margin-bottom:8px;">
+            <input type="text" id="in-alarm-name" class="grow" placeholder="Naam (bijv. Gast / Schoonmaker / Eigen naam)" maxlength="48"/>
+            <input type="text" id="in-alarm-pin" style="width:160px;" placeholder="Code (6–10 cijfers)" maxlength="10" inputmode="numeric"/>
+            <select id="in-alarm-kind" style="width:180px;">
+              <option value="permanent" ${this._alarmNewKind === "permanent" ? "selected" : ""}>Vast</option>
+              <option value="once" ${this._alarmNewKind === "once" ? "selected" : ""}>Eenmalig (uit + aan)</option>
+              <option value="temporary" ${this._alarmNewKind === "temporary" ? "selected" : ""}>Tijdelijk (van / tot)</option>
+            </select>
+          </div>
+          ${
+            this._alarmNewKind === "temporary"
+              ? `<div class="row" style="margin-bottom:8px;">
+                  <div class="field grow" style="margin:0;">
+                    <label>Geldig vanaf</label>
+                    <input type="datetime-local" id="in-alarm-from" style="width:100%;padding:8px;border-radius:10px;border:1px solid var(--divider-color,rgba(255,255,255,0.16));background:var(--primary-background-color,#111318);color:inherit;"/>
+                  </div>
+                  <div class="field grow" style="margin:0;">
+                    <label>Geldig tot</label>
+                    <input type="datetime-local" id="in-alarm-until" style="width:100%;padding:8px;border-radius:10px;border:1px solid var(--divider-color,rgba(255,255,255,0.16));background:var(--primary-background-color,#111318);color:inherit;"/>
+                  </div>
+                </div>`
+              : ""
+          }
+          <button class="btn btn-primary btn-sm" id="btn-add-alarm-user" ${this._alarmBusy ? "disabled" : ""}>+ Gebruiker toevoegen</button>
         </div>
       </div>
     `;

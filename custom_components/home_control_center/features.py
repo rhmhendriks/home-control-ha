@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import io
 import logging
+import re
+import secrets
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
@@ -18,8 +23,19 @@ CALENDAR_CACHE_TTL = 60.0
 MAX_CAMERAS = 8
 MAX_CALENDARS = 8
 MAX_QUICK_PROMPTS = 6
+MAX_ALARM_USERS = 24
 MAX_SNAP_W = 640
 MAX_SNAP_H = 400
+PIN_RE = re.compile(r"^\d{6,10}$")
+
+ALLOWED_TIMEZONES = (
+    "Europe/Amsterdam",
+    "Europe/Brussels",
+    "Europe/Berlin",
+    "Europe/Paris",
+    "Europe/London",
+    "UTC",
+)
 
 DUTCH_WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
 DUTCH_MONTHS = (
@@ -73,8 +89,13 @@ DEFAULT_QUICK_PROMPTS = [
 ]
 
 
-def _local_now() -> datetime:
-    """Return Home Assistant's configured local datetime, falling back to UTC."""
+def _local_now(tz_name: str | None = None) -> datetime:
+    """Return local datetime using the selected IANA timezone, HA timezone, or UTC."""
+    if tz_name and tz_name in ALLOWED_TIMEZONES:
+        try:
+            return datetime.now(ZoneInfo(tz_name))
+        except Exception:  # noqa: BLE001
+            pass
     try:
         from homeassistant.util import dt as dt_util  # noqa: PLC0415
 
@@ -104,13 +125,146 @@ def _all_domain_states(hass: Any, domain: str) -> list[Any]:
     return out
 
 
-def format_dutch_clock(now: datetime | None = None) -> dict[str, str]:
+def format_dutch_clock(now: datetime | None = None, tz_name: str | None = None) -> dict[str, str]:
     """Format local time (HH:MM) and Dutch date string for the Ambient header."""
-    dt = now or _local_now()
+    dt = now or _local_now(tz_name)
     return {
         "time": f"{dt.hour:02d}:{dt.minute:02d}",
         "date": f"{DUTCH_WEEKDAYS[dt.weekday()]} {dt.day} {DUTCH_MONTHS[dt.month]}",
+        "timezone": tz_name if (tz_name and tz_name in ALLOWED_TIMEZONES) else "Europe/Amsterdam",
     }
+
+
+def _hash_pin(pin: str, salt: str) -> str:
+    """Compute a salted SHA-256 digest for a 6-10 digit alarm PIN."""
+    return hashlib.sha256(f"{salt}:{pin}".encode("utf-8")).hexdigest()
+
+
+def create_alarm_user(
+    name: str,
+    pin: str,
+    kind: str = "permanent",
+    valid_from: str | None = None,
+    valid_until: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate and construct a hashed alarm user record (6-10 digit PIN required)."""
+    clean_name = (name or "").strip()[:48]
+    if not clean_name:
+        return None, "Voer een gebruikersnaam in."
+    clean_pin = (pin or "").strip()
+    if not PIN_RE.match(clean_pin):
+        return None, "De pincode moet uit 6 tot 10 cijfers bestaan."
+    clean_kind = kind if kind in ("permanent", "once", "temporary") else "permanent"
+
+    vf_norm = None
+    vu_norm = None
+    if clean_kind == "temporary":
+        try:
+            dt_from = datetime.fromisoformat((valid_from or "").strip().replace("Z", "+00:00"))
+            dt_until = datetime.fromisoformat((valid_until or "").strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None, "Vul geldige begin- en einddatum/tijd in voor een tijdelijke code."
+        if dt_from.tzinfo is None:
+            dt_from = dt_from.replace(tzinfo=timezone.utc)
+        if dt_until.tzinfo is None:
+            dt_until = dt_until.replace(tzinfo=timezone.utc)
+        if dt_until <= dt_from:
+            return None, "Eindtijd moet na de begintijd liggen."
+        vf_norm = dt_from.astimezone(timezone.utc).isoformat()
+        vu_norm = dt_until.astimezone(timezone.utc).isoformat()
+
+    salt = secrets.token_hex(16)
+    return {
+        "id": secrets.token_hex(8),
+        "name": clean_name,
+        "kind": clean_kind,
+        "salt": salt,
+        "pin_hash": _hash_pin(clean_pin, salt),
+        "once_stage": "ready" if clean_kind == "once" else None,
+        "valid_from": vf_norm,
+        "valid_until": vu_norm,
+        "created_at": int(time.time()),
+        "last_used_at": None,
+    }, None
+
+
+def sanitize_alarm_users(users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return non-secret metadata for alarm users (never leaking salt or pin_hash)."""
+    out: list[dict[str, Any]] = []
+    for u in users or []:
+        if not isinstance(u, dict) or not u.get("id"):
+            continue
+        out.append(
+            {
+                "id": u["id"],
+                "name": u.get("name", ""),
+                "kind": u.get("kind", "permanent"),
+                "once_stage": u.get("once_stage"),
+                "valid_from": u.get("valid_from"),
+                "valid_until": u.get("valid_until"),
+                "last_used_at": u.get("last_used_at"),
+            }
+        )
+    return out
+
+
+def verify_and_consume_alarm_pin(
+    users: list[dict[str, Any]],
+    pin: str,
+    action: str,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str | None]:
+    """Verify a 6-10 digit PIN against permanent, one-time (disarm+arm), or temporary users."""
+    clean_pin = (pin or "").strip()
+    if not PIN_RE.match(clean_pin):
+        return None, users, "Voer een geldige code van 6 tot 10 cijfers in."
+    if not users:
+        return None, users, "Voeg eerst een alarmgebruiker (6–10 cijfers) toe in het HA zijmenu."
+
+    now = now_utc or datetime.now(timezone.utc)
+    updated_users = [dict(u) for u in users]
+    is_disarm = action == "alarm_disarm"
+
+    for u in updated_users:
+        salt = u.get("salt")
+        stored_hash = u.get("pin_hash")
+        if not salt or not stored_hash:
+            continue
+        if not hmac.compare_digest(stored_hash, _hash_pin(clean_pin, salt)):
+            continue
+
+        kind = u.get("kind", "permanent")
+        if kind == "once":
+            stage = u.get("once_stage", "ready")
+            if stage == "used":
+                return None, users, "Deze eenmalige code is al verbruikt (uit- en aangezet)."
+            if is_disarm:
+                if stage != "ready":
+                    return None, users, "Deze eenmalige code is al gebruikt om uit te schakelen."
+                u["once_stage"] = "disarmed"
+            else:
+                if stage == "disarmed":
+                    u["once_stage"] = "used"
+                elif stage == "ready":
+                    # Allow arming once if user arms first, mark used.
+                    u["once_stage"] = "used"
+        elif kind == "temporary":
+            vf = u.get("valid_from")
+            vu = u.get("valid_until")
+            try:
+                dt_from = datetime.fromisoformat(str(vf).replace("Z", "+00:00"))
+                dt_until = datetime.fromisoformat(str(vu).replace("Z", "+00:00"))
+            except ValueError:
+                return None, users, "Tijdelijke code heeft een ongeldige geldigheidsperiode."
+            if now < dt_from:
+                return None, users, "Deze tijdelijke code is nog niet geldig."
+            if now > dt_until:
+                return None, users, "Deze tijdelijke code is verlopen."
+
+        u["last_used_at"] = int(time.time())
+        return u, updated_users, None
+
+    return None, users, "Onjuiste pincode."
 
 
 def build_weather_summary(hass: Any, profile: dict[str, Any]) -> dict[str, Any] | None:
@@ -221,7 +375,8 @@ async def async_build_agenda(
         if now_mono - cached_at < CALENDAR_CACHE_TTL:
             return cached_items
 
-    now = now_local or _local_now()
+    disp_tz = (profile.get("display") or {}).get("timezone") if isinstance(profile.get("display"), dict) else None
+    now = now_local or _local_now(disp_tz)
     start_window = now.replace(hour=0, minute=0, second=0, microsecond=0)
     end_window = now + timedelta(hours=lookahead_h)
     raw_items: list[tuple[bool, datetime, dict[str, Any]]] = []
@@ -257,12 +412,10 @@ async def async_build_agenda(
                     ev_dt, is_all_day = _parse_event_dt(ev.get("start"), now.tzinfo)
                     if ev_dt is None:
                         continue
-                    # Drop timed events that already started more than 30 min ago unless ongoing.
                     if not is_all_day and ev_dt < now - timedelta(minutes=30):
                         end_dt, _ = _parse_event_dt(ev.get("end"), now.tzinfo)
                         if not end_dt or end_dt <= now:
                             continue
-                    # Keep only today's all-day events (avoid tomorrow's all-day leaking early).
                     if is_all_day and ev_dt.date() > now.date():
                         continue
                     raw_items.append(
@@ -293,56 +446,60 @@ async def async_build_ambient_context(
     calendar_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] | None = None,
     now_local: datetime | None = None,
 ) -> dict[str, Any]:
-    """Assemble local clock/date, weather, and upcoming agenda for the Ambient screen."""
-    clock = format_dutch_clock(now_local)
+    """Assemble local clock/date (using display timezone), weather, and upcoming agenda."""
+    disp_tz = (profile.get("display") or {}).get("timezone") if isinstance(profile.get("display"), dict) else None
+    clock = format_dutch_clock(now_local, tz_name=disp_tz)
     weather = build_weather_summary(hass, profile)
     agenda = await async_build_agenda(hass, profile, calendar_cache=calendar_cache, now_local=now_local)
     return {
         "time": clock["time"],
         "date": clock["date"],
+        "timezone": clock["timezone"],
         "weather": weather,
         "agenda": agenda,
     }
 
 
-def _resolve_alarm_entity(hass: Any, profile: dict[str, Any]) -> Any | None:
-    """Resolve configured or first enabled alarm_control_panel.* entity."""
+def _resolve_alarm_entities(hass: Any, profile: dict[str, Any]) -> list[Any]:
+    """Resolve all enabled alarm_control_panel.* entities (supporting both Ring and Tuya simultaneously)."""
+    all_panels = _all_domain_states(hass, "alarm_control_panel")
     sec_cfg = profile.get("security") if isinstance(profile.get("security"), dict) else {}
-    eid = sec_cfg.get("alarm_entity") or None
-    st = hass.states.get(eid) if eid else None
-    if st is None:
-        panels = _all_domain_states(hass, "alarm_control_panel")
-        st = panels[0] if panels else None
-    return st
+    primary_eid = sec_cfg.get("alarm_entity") or None
+    if primary_eid:
+        all_panels.sort(key=lambda s: (s.entity_id != primary_eid, (getattr(s, "name", None) or s.entity_id).lower()))
+    return all_panels[:6]
 
 
-def build_security_status(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Build alarm_control_panel status, supported arm modes, and active door/window/motion sensors."""
-    st = _resolve_alarm_entity(hass, profile)
-    panel_obj: dict[str, Any] | None = None
-    if st is not None:
-        attrs = st.attributes or {}
-        feats = int(attrs.get("supported_features") or 0)
-        modes: list[str] = []
-        if feats & 1:
-            modes.append("armed_home")
-        if feats & 2:
-            modes.append("armed_away")
-        if feats & 4:
-            modes.append("armed_night")
-        if feats & 32:
-            modes.append("armed_vacation")
-        if not modes:
-            modes = ["armed_home", "armed_away", "armed_night"]
-        code_fmt = attrs.get("code_format")
-        panel_obj = {
-            "id": st.entity_id,
-            "name": getattr(st, "name", None) or st.entity_id,
-            "state": None if st.state in ("unavailable", "unknown", "") else st.state,
-            "code_format": str(code_fmt) if code_fmt else None,
-            "code_arm_required": bool(attrs.get("code_arm_required", False)),
-            "modes": modes,
-        }
+def _serialize_alarm_panel(st: Any) -> dict[str, Any]:
+    """Serialize one alarm_control_panel state including supported arm modes."""
+    attrs = st.attributes or {}
+    feats = int(attrs.get("supported_features") or 0)
+    modes: list[str] = []
+    if feats & 1:
+        modes.append("armed_home")
+    if feats & 2:
+        modes.append("armed_away")
+    if feats & 4:
+        modes.append("armed_night")
+    if feats & 32:
+        modes.append("armed_vacation")
+    if not modes:
+        modes = ["armed_home", "armed_away", "armed_night"]
+    return {
+        "id": st.entity_id,
+        "name": getattr(st, "name", None) or st.entity_id,
+        "state": None if st.state in ("unavailable", "unknown", "") else st.state,
+        "code_format": "number",
+        "code_arm_required": True,
+        "modes": modes,
+    }
+
+
+def build_security_status(hass: Any, profile: dict[str, Any], user_count: int = 0) -> dict[str, Any]:
+    """Build multi-alarm (Ring & Tuya) status, supported arm modes, and open security sensors."""
+    panel_states = _resolve_alarm_entities(hass, profile)
+    panels = [_serialize_alarm_panel(st) for st in panel_states]
+    primary = panels[0] if panels else None
 
     sensors: list[dict[str, Any]] = []
     for bs in _all_domain_states(hass, "binary_sensor"):
@@ -359,12 +516,13 @@ def build_security_status(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
                 "open": is_open,
             }
         )
-    # Sort open/triggered sensors first, keep bounded to 16.
     sensors.sort(key=lambda item: (not item["open"], item["name"].lower()))
     return {
-        "panel": panel_obj,
+        "panel": primary,
+        "panels": panels,
         "sensors": sensors[:16],
         "open_count": sum(1 for s in sensors if s["open"]),
+        "user_count": user_count,
     }
 
 
@@ -375,11 +533,11 @@ def validate_alarm_action(
     action: str,
     code: Any = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
-    """Validate an allowlisted alarm_control_panel action with optional PIN code."""
+    """Validate an allowlisted alarm_control_panel action targeting any managed Ring/Tuya alarm."""
     if action not in ALARM_ACTIONS:
         return None
-    st = _resolve_alarm_entity(hass, profile)
-    if st is None or st.entity_id != entity_id:
+    allowed = {st.entity_id for st in _resolve_alarm_entities(hass, profile)}
+    if entity_id not in allowed:
         return None
     service_data: dict[str, Any] = {"entity_id": entity_id}
     if isinstance(code, str) and code.strip():
@@ -424,7 +582,6 @@ def _convert_camera_image(raw_bytes: bytes, width: int, height: int, fmt: str) -
         from PIL import Image  # noqa: PLC0415
 
         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        # Center-crop to target aspect ratio so camera tiles stay crisp without stretching.
         src_w, src_h = img.size
         target_ratio = width / float(height)
         src_ratio = src_w / float(src_h) if src_h else target_ratio
@@ -561,7 +718,7 @@ async def async_run_assist(
 
 
 class SecurityView(HomeAssistantView):
-    """Return alarm control panel status, supported arm modes, and open security sensors."""
+    """Return all alarm control panel statuses (Ring/Tuya), supported modes, and open security sensors."""
 
     url = "/api/home_control_center/security"
     name = "api:home_control_center:security"
@@ -578,7 +735,77 @@ class SecurityView(HomeAssistantView):
         if not auth:
             return json_no_store({"error": "unauthorized"}, 401)
         _, profile = auth
-        return json_no_store(build_security_status(self.hass, profile))
+        users = bridge.entry.data.get("alarm_users") or []
+        return json_no_store(build_security_status(self.hass, profile, user_count=len(users)))
+
+
+class AdminAlarmUsersView(HomeAssistantView):
+    """Admin-only endpoints to manage 6-10 digit permanent, one-time, and temporary alarm codes."""
+
+    url = "/api/home_control_center/admin/alarm_users"
+    name = "api:home_control_center:admin:alarm_users"
+    requires_auth = True
+
+    def __init__(self, hass: Any) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request) -> web.Response:
+        from .api import current, json_no_store  # noqa: PLC0415
+
+        user = request.get("hass_user") if hasattr(request, "get") else None
+        if not (user and getattr(user, "is_admin", False)):
+            return json_no_store({"error": "forbidden"}, 403)
+        bridge = current(self.hass)
+        if not bridge:
+            return json_no_store({"error": "not_ready"}, 503)
+        users = bridge.entry.data.get("alarm_users") or []
+        return json_no_store({"users": sanitize_alarm_users(users)})
+
+    async def post(self, request: web.Request) -> web.Response:
+        from .api import current, json_no_store, read_json_body  # noqa: PLC0415
+
+        user = request.get("hass_user") if hasattr(request, "get") else None
+        if not (user and getattr(user, "is_admin", False)):
+            return json_no_store({"error": "forbidden"}, 403)
+        bridge = current(self.hass)
+        if not bridge:
+            return json_no_store({"error": "not_ready"}, 503)
+        data = await read_json_body(request)
+        if not data:
+            return json_no_store({"error": "invalid_request"}, 400)
+
+        action = data.get("action")
+        users = list(bridge.entry.data.get("alarm_users") or [])
+
+        if action == "add":
+            if len(users) >= MAX_ALARM_USERS:
+                return json_no_store({"error": "limit_reached", "message": "Maximaal 24 alarmgebruikers bereikt."}, 400)
+            rec, err = create_alarm_user(
+                str(data.get("name") or ""),
+                str(data.get("pin") or ""),
+                str(data.get("kind") or "permanent"),
+                data.get("valid_from"),
+                data.get("valid_until"),
+            )
+            if err or rec is None:
+                return json_no_store({"error": "validation_error", "message": err or "Ongeldige code."}, 400)
+            users.append(rec)
+            self.hass.config_entries.async_update_entry(
+                bridge.entry, data={**bridge.entry.data, "alarm_users": users}
+            )
+            return json_no_store({"ok": True, "users": sanitize_alarm_users(users)})
+
+        if action == "delete":
+            uid = data.get("id")
+            if not isinstance(uid, str):
+                return json_no_store({"error": "invalid_request"}, 400)
+            users = [u for u in users if u.get("id") != uid]
+            self.hass.config_entries.async_update_entry(
+                bridge.entry, data={**bridge.entry.data, "alarm_users": users}
+            )
+            return json_no_store({"ok": True, "users": sanitize_alarm_users(users)})
+
+        return json_no_store({"error": "unknown_action"}, 400)
 
 
 class CamerasView(HomeAssistantView):

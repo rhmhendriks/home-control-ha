@@ -127,7 +127,7 @@ class Bridge:
     def register(self) -> None:
         """Register HTTP views once on the Home Assistant HTTP server."""
         from .admin import AdminConfigView, AdminProfileActionView, AdminProfileView  # noqa: PLC0415
-        from .features import AssistView, CamerasView, CameraSnapView, SecurityView  # noqa: PLC0415
+        from .features import AdminAlarmUsersView, AssistView, CamerasView, CameraSnapView, SecurityView  # noqa: PLC0415
         from .ota import AdminOtaUploadView, AdminOtaView, OtaBinaryView  # noqa: PLC0415
 
         for view_cls in (
@@ -147,6 +147,7 @@ class Bridge:
             AdminConfigView,
             AdminProfileView,
             AdminProfileActionView,
+            AdminAlarmUsersView,
             AdminOtaView,
             AdminOtaUploadView,
         ):
@@ -543,19 +544,42 @@ class ActionView(BaseView):
             )
             return json_no_store(payload)
 
-        from .features import ALARM_ACTIONS, build_security_status, validate_alarm_action  # noqa: PLC0415
+        from .features import (  # noqa: PLC0415
+            ALARM_ACTIONS,
+            build_security_status,
+            validate_alarm_action,
+            verify_and_consume_alarm_pin,
+        )
 
         if action in ALARM_ACTIONS:
-            alarm_call = validate_alarm_action(self.hass, profile, entity_id, action, data.get("code"))
+            raw_pin = str(data.get("code") or "")
+            alarm_users = list(bridge.entry.data.get("alarm_users") or [])
+            matched_user, updated_users, pin_err = verify_and_consume_alarm_pin(
+                alarm_users, raw_pin, action
+            )
+            if pin_err or not matched_user:
+                return json_no_store({"error": "invalid_pin", "message": pin_err or "Ongeldige pincode."}, 403)
+
+            sec_cfg = bridge.entry.data.get("security") if isinstance(bridge.entry.data.get("security"), dict) else {}
+            backend_code = sec_cfg.get("backend_code") or None
+            alarm_call = validate_alarm_action(
+                self.hass, profile, entity_id, action, backend_code if backend_code else None
+            )
             if not alarm_call:
-                return json_no_store({"error": "forbidden"}, 403)
+                return json_no_store({"error": "forbidden", "message": "Alarm niet toegestaan."}, 403)
             domain, service, service_data = alarm_call
             try:
                 await self.hass.services.async_call(domain, service, service_data, blocking=True)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Failed executing %s.%s for %s", domain, service, entity_id)
-                return json_no_store({"error": "service_failed"}, 502)
-            return json_no_store(build_security_status(self.hass, profile))
+                return json_no_store({"error": "service_failed", "message": "Alarm-opdracht mislukt in HA."}, 502)
+
+            self.hass.config_entries.async_update_entry(
+                bridge.entry, data={**bridge.entry.data, "alarm_users": updated_users}
+            )
+            resp_sec = build_security_status(self.hass, profile, user_count=len(updated_users))
+            resp_sec["last_user"] = matched_user.get("name", "")
+            return json_no_store(resp_sec)
 
         target_area = data.get("area_id") if isinstance(data.get("area_id"), str) and data.get("area_id") else None
         service_call = validate_scoped_action(
@@ -621,8 +645,10 @@ def default_goal_for_unit(unit: str | None) -> float:
     return 100.0
 
 
-def normalize_display_settings(raw: Any) -> dict[str, int]:
-    """Normalize display hardware settings (rotation, brightness, idle_timeout_s)."""
+def normalize_display_settings(raw: Any) -> dict[str, Any]:
+    """Normalize display hardware settings (rotation, brightness, idle_timeout_s, timezone)."""
+    from .features import ALLOWED_TIMEZONES  # noqa: PLC0415
+
     src = raw if isinstance(raw, dict) else {}
     rot = src.get("rotation", 0)
     try:
@@ -644,11 +670,17 @@ def normalize_display_settings(raw: Any) -> dict[str, int]:
         timeout = 60
     timeout = max(15, min(600, timeout))
 
-    return {"rotation": rot_int, "brightness": bright, "idle_timeout_s": timeout}
+    tz = str(src.get("timezone") or "Europe/Amsterdam").strip()
+    if tz not in ALLOWED_TIMEZONES:
+        tz = "Europe/Amsterdam"
+
+    return {"rotation": rot_int, "brightness": bright, "idle_timeout_s": timeout, "timezone": tz}
 
 
 def update_display_settings(profile: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any] | None:
     """Apply validated display setting updates sent from the display itself."""
+    from .features import ALLOWED_TIMEZONES  # noqa: PLC0415
+
     cur = normalize_display_settings(profile.get("display"))
     changed = False
     if "rotation" in patch:
@@ -677,6 +709,12 @@ def update_display_settings(profile: dict[str, Any], patch: dict[str, Any]) -> d
         if not (15 <= timeout <= 600):
             return None
         cur["idle_timeout_s"] = timeout
+        changed = True
+    if "timezone" in patch:
+        tz = str(patch["timezone"] or "").strip()
+        if tz not in ALLOWED_TIMEZONES:
+            return None
+        cur["timezone"] = tz
         changed = True
     if not changed:
         return None
@@ -1988,12 +2026,54 @@ def validate_scoped_action(
     return None
 
 
+def _classify_room_entity(hass: Any, entity_id: str) -> str:
+    """Classify a room entity into lights, switches, scenes, energy, media_players, outlets, sensors, or devices."""
+    domain = entity_id.split(".", 1)[0]
+    if domain == "light":
+        return "lights"
+    if domain == "scene":
+        return "scenes"
+    if domain == "media_player":
+        return "media_players"
+    st = hass.states.get(entity_id)
+    attrs = (st.attributes if st else {}) or {}
+    dc = str(attrs.get("device_class") or "").lower()
+    unit = str(attrs.get("unit_of_measurement") or "").strip()
+    low = entity_id.lower()
+    if domain == "switch":
+        if dc == "outlet" or any(tok in low for tok in ("plug", "socket", "stopcontact", "stekker", "outlet")):
+            return "outlets"
+        return "switches"
+    if domain == "sensor":
+        if dc in ("power", "energy", "gas", "water", "voltage", "current", "monetary") or unit in (
+            "W", "kW", "kWh", "Wh", "m³", "m3", "L", "l", "V", "A", "€", "EUR"
+        ):
+            return "energy"
+        return "sensors"
+    if domain == "binary_sensor":
+        return "sensors"
+    return "devices"
+
+
+def _attach_media_art(hass: Any, entity_id: str, obj: dict[str, Any], art_urls: dict[str, str] | None) -> None:
+    """Attach a cover art proxy key to a serialized media_player dict when available."""
+    if art_urls is None:
+        return
+    st = hass.states.get(entity_id)
+    pic = (st.attributes or {}).get("entity_picture") if st else None
+    if isinstance(pic, str) and pic:
+        art_ref = pic if pic.startswith(("http://", "https://")) else f"entity:{entity_id}"
+        ak = register_art(art_urls, art_ref)
+        if ak:
+            obj["art"] = ak
+
+
 def _project_room(
     hass: Any,
     profile: dict[str, Any],
     art_urls: dict[str, str] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Project a display profile's area entities, widgets, scenes, and media player."""
+    """Project a display profile's area entities categorized cleanly into Home groups."""
     entities = entity_registry.async_get(hass)
     devices = device_registry.async_get(hass)
     areas = area_registry.async_get(hass)
@@ -2001,14 +2081,8 @@ def _project_room(
 
     media_id = profile.get("media_player")
     media_obj = _serialize_entity(hass, entities, media_id, include_media=True) if media_id else None
-    if media_obj and art_urls is not None:
-        st = hass.states.get(media_id)
-        pic = (st.attributes or {}).get("entity_picture") if st else None
-        if isinstance(pic, str) and pic:
-            art_ref = pic if pic.startswith(("http://", "https://")) else f"entity:{media_id}"
-            ak = register_art(art_urls, art_ref)
-            if ak:
-                media_obj["art"] = ak
+    if media_obj:
+        _attach_media_art(hass, media_id, media_obj, art_urls)
 
     result: dict[str, Any] = {
         "name": profile["name"],
@@ -2020,6 +2094,10 @@ def _project_room(
         "scenes": [],
         "lights": [],
         "switches": [],
+        "energy_sensors": [],
+        "room_media": [],
+        "outlets": [],
+        "sensors": [],
         "devices": [],
     }
     used: set[str] = set()
@@ -2042,24 +2120,32 @@ def _project_room(
             continue
         domain = entry.entity_id.split(".", 1)[0]
         obj = _serialize_entity(
-            hass, entities, entry.entity_id, include_light=(domain == "light")
+            hass,
+            entities,
+            entry.entity_id,
+            include_media=(domain == "media_player"),
+            include_light=(domain == "light"),
         )
         if obj:
+            if domain == "media_player":
+                _attach_media_art(hass, entry.entity_id, obj, art_urls)
             candidates.append((domain, obj))
 
     candidates.sort(key=lambda pair: (pair[1]["state"] is None, pair[1]["name"].lower(), pair[1]["id"]))
-    for domain, obj in candidates:
+    for _domain, obj in candidates:
         if len(used) >= MAX_ENTITIES:
             break
-        if domain == "light":
-            group = "lights"
-        elif domain == "switch":
-            group = "switches"
-        elif domain == "scene":
-            group = "scenes"
+        cat = _classify_room_entity(hass, obj["id"])
+        if cat == "energy":
+            result["energy_sensors"].append(obj)
+        elif cat == "media_players":
+            result["room_media"].append(obj)
+        elif cat == "outlets":
+            result["outlets"].append(obj)
+        elif cat == "sensors":
+            result["sensors"].append(obj)
         else:
-            group = "devices"
-        result[group].append(obj)
+            result[cat].append(obj)
         used.add(obj["id"])
 
     return entities, result
@@ -2251,6 +2337,10 @@ def build_room_detail(
         "scenes": [],
         "lights": [],
         "switches": [],
+        "energy_sensors": [],
+        "room_media": [],
+        "outlets": [],
+        "sensors": [],
         "devices": [],
     }
     used: set[str] = set()
@@ -2268,14 +2358,7 @@ def build_room_detail(
         if domain == "media_player" and first_mp is None:
             mp_obj = _serialize_entity(hass, entities, entry.entity_id, include_media=True)
             if mp_obj:
-                if art_urls is not None:
-                    st = hass.states.get(entry.entity_id)
-                    pic = (st.attributes or {}).get("entity_picture") if st else None
-                    if isinstance(pic, str) and pic:
-                        art_ref = pic if pic.startswith(("http://", "https://")) else f"entity:{entry.entity_id}"
-                        ak = register_art(art_urls, art_ref)
-                        if ak:
-                            mp_obj["art"] = ak
+                _attach_media_art(hass, entry.entity_id, mp_obj, art_urls)
                 first_mp = mp_obj
                 used.add(entry.entity_id)
                 continue
@@ -2295,9 +2378,15 @@ def build_room_detail(
                     used.add(entry.entity_id)
                     continue
         obj = _serialize_entity(
-            hass, entities, entry.entity_id, include_light=(domain == "light")
+            hass,
+            entities,
+            entry.entity_id,
+            include_media=(domain == "media_player"),
+            include_light=(domain == "light"),
         )
         if obj:
+            if domain == "media_player":
+                _attach_media_art(hass, entry.entity_id, obj, art_urls)
             candidates.append((domain, obj))
 
     if first_mp:
@@ -2308,20 +2397,22 @@ def build_room_detail(
         result["widgets"].append(hum_widget)
 
     candidates.sort(key=lambda pair: (pair[1]["state"] is None, pair[1]["name"].lower(), pair[1]["id"]))
-    for domain, obj in candidates:
+    for _domain, obj in candidates:
         if len(used) >= 48:
             break
         if obj["id"] in used:
             continue
-        if domain == "light":
-            group = "lights"
-        elif domain == "switch":
-            group = "switches"
-        elif domain == "scene":
-            group = "scenes"
+        cat = _classify_room_entity(hass, obj["id"])
+        if cat == "energy":
+            result["energy_sensors"].append(obj)
+        elif cat == "media_players":
+            result["room_media"].append(obj)
+        elif cat == "outlets":
+            result["outlets"].append(obj)
+        elif cat == "sensors":
+            result["sensors"].append(obj)
         else:
-            group = "devices"
-        result[group].append(obj)
+            result[cat].append(obj)
         used.add(obj["id"])
 
     return result
