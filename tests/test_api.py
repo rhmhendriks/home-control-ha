@@ -71,6 +71,11 @@ def _load_api_module():
     admin_mod = importlib.util.module_from_spec(admin_spec)
     sys.modules["hcc_test_pkg.admin"] = admin_mod
     admin_spec.loader.exec_module(admin_mod)
+
+    ota_spec = importlib.util.spec_from_file_location("hcc_test_pkg.ota", comp_dir / "ota.py")
+    ota_mod = importlib.util.module_from_spec(ota_spec)
+    sys.modules["hcc_test_pkg.ota"] = ota_mod
+    ota_spec.loader.exec_module(ota_mod)
     return api_mod
 
 
@@ -800,6 +805,46 @@ class DashboardAndActionTests(unittest.TestCase):
         self.assertEqual(len(cfg["profiles"]), 1)
         self.assertTrue(cfg["profiles"][0]["paired"])
         self.assertNotIn("token_hash", cfg["profiles"][0])
+
+    def test_ota_semver_verification_and_directives(self) -> None:
+        """Verify OTA semver checks, ESP32 magic/SHA-256 validation, and auto-completion."""
+        ota_mod = sys.modules["hcc_test_pkg.ota"]
+        self.assertTrue(ota_mod.is_newer_version("v0.2.1", "v0.2.0"))
+        self.assertFalse(ota_mod.is_newer_version("v0.2.0", "v0.2.0-dirty"))
+        self.assertEqual(
+            ota_mod.extract_sha256_text("a" * 64 + "  home_control.bin\n"),
+            "a" * 64,
+        )
+
+        # Reject invalid magic byte
+        sha, err = ota_mod.validate_esp_firmware(b"\x00" * 70000)
+        self.assertIsNone(sha)
+        self.assertIn("0xE9", err)
+
+        # Valid magic byte + SHA-256 check
+        good_blob = bytes([0xE9]) + b"\x11" * 70000
+        sha_ok, err_ok = ota_mod.validate_esp_firmware(good_blob)
+        self.assertIsNone(err_ok)
+        self.assertEqual(len(sha_ok), 64)
+        _, err_bad_sha = ota_mod.validate_esp_firmware(good_blob, expected_sha256="0" * 64)
+        self.assertIsNotNone(err_bad_sha)
+
+        # Queued OTA directive + auto-complete once display reports target version
+        class _FakeOtaBridge:
+            ota_binaries = {sha_ok: {"version": "v0.2.1", "sha256": sha_ok, "size": len(good_blob), "blob": good_blob}}
+            pending_ota = {}
+
+        b = _FakeOtaBridge()
+        ota_mod.queue_ota_for_profile(b, "p1", b.ota_binaries[sha_ok])
+        directive = ota_mod.build_display_ota_directive(b, "p1", "v0.2.0")
+        self.assertIsNotNone(directive)
+        self.assertEqual(directive["version"], "v0.2.1")
+        self.assertEqual(directive["sha256"], sha_ok)
+
+        # Once display boots into v0.2.1, directive clears and job marks done
+        done_dir = ota_mod.build_display_ota_directive(b, "p1", "v0.2.1")
+        self.assertIsNone(done_dir)
+        self.assertEqual(b.pending_ota["p1"]["status"], "done")
 
 
 if __name__ == "__main__":

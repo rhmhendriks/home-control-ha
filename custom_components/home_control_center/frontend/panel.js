@@ -92,6 +92,21 @@ class HomeControlCenterPanel extends HTMLElement {
     this._sensorSearch = "";
     this._sensorEnergyOnly = false;
     this._widgetSearch = "";
+    this._ota = null;
+    this._otaLoading = false;
+    this._otaBusy = false;
+    this._otaPollTimer = null;
+  }
+
+  disconnectedCallback() {
+    if (this._otaPollTimer) {
+      clearInterval(this._otaPollTimer);
+      this._otaPollTimer = null;
+    }
+    if (this._toastTimer) {
+      clearTimeout(this._toastTimer);
+      this._toastTimer = null;
+    }
   }
 
   set hass(hass) {
@@ -145,6 +160,97 @@ class HomeControlCenterPanel extends HTMLElement {
       this._showToast(`Laden mislukt: ${err?.message || err}`, true);
     } finally {
       this._loading = false;
+      this._render();
+    }
+  }
+
+  async _loadOta(force = false) {
+    if (!this._hass) return;
+    this._otaLoading = true;
+    this._render();
+    try {
+      const url = force ? "home_control_center/admin/ota?force=1" : "home_control_center/admin/ota";
+      this._ota = await this._hass.callApi("GET", url);
+      this._ensureOtaPolling();
+    } catch (err) {
+      this._showToast(`OTA-status laden mislukt: ${err?.message || err}`, true);
+    } finally {
+      this._otaLoading = false;
+      this._render();
+    }
+  }
+
+  _ensureOtaPolling() {
+    const jobs = this._ota?.jobs || {};
+    const anyActive = Object.values(jobs).some((j) => ["queued", "downloading", "verifying", "rebooting"].includes(j.status));
+    if (anyActive && !this._otaPollTimer) {
+      this._otaPollTimer = setInterval(async () => {
+        if (!this._hass || this._tab !== "ota") return;
+        try {
+          this._ota = await this._hass.callApi("GET", "home_control_center/admin/ota");
+          const cfg = await this._hass.callApi("GET", "home_control_center/admin/config");
+          this._config = cfg;
+          this._render();
+          const stillActive = Object.values(this._ota?.jobs || {}).some((j) =>
+            ["queued", "downloading", "verifying", "rebooting"].includes(j.status)
+          );
+          if (!stillActive && this._otaPollTimer) {
+            clearInterval(this._otaPollTimer);
+            this._otaPollTimer = null;
+          }
+        } catch (_) {}
+      }, 3000);
+    } else if (!anyActive && this._otaPollTimer) {
+      clearInterval(this._otaPollTimer);
+      this._otaPollTimer = null;
+    }
+  }
+
+  async _otaAction(payload) {
+    if (!this._hass) return;
+    this._otaBusy = true;
+    this._render();
+    try {
+      const res = await this._hass.callApi("POST", "home_control_center/admin/ota", payload);
+      if (payload.action === "save_settings") {
+        this._showToast("OTA-instellingen opgeslagen.");
+      } else if (payload.action === "trigger" || payload.action === "trigger_all") {
+        this._showToast(`Firmware ${res.version || ""} klaargezet — scherm start update binnen enkele seconden.`);
+      } else if (payload.action === "cancel") {
+        this._showToast("Update geannuleerd.");
+      }
+      await this._loadOta(false);
+    } catch (err) {
+      this._showToast(err?.body?.message || err?.message || "OTA-actie mislukt", true);
+    } finally {
+      this._otaBusy = false;
+      this._render();
+    }
+  }
+
+  async _uploadOtaBinary(profileId, file) {
+    if (!this._hass || !file) return;
+    this._otaBusy = true;
+    this._render();
+    try {
+      const token = this._hass.auth?.data?.access_token;
+      const ver = encodeURIComponent(file.name.replace(/\.bin$/i, "").slice(0, 20) || "custom");
+      const resp = await fetch(
+        `/api/home_control_center/admin/ota/upload?profile_id=${encodeURIComponent(profileId)}&version=${ver}`,
+        {
+          method: "POST",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          body: file,
+        }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.message || `HTTP ${resp.status}`);
+      this._showToast("Lokale firmware geverifieerd en klaargezet voor het scherm!");
+      await this._loadOta(false);
+    } catch (err) {
+      this._showToast(err?.message || "Uploaden mislukt", true);
+    } finally {
+      this._otaBusy = false;
       this._render();
     }
   }
@@ -1048,9 +1154,16 @@ class HomeControlCenterPanel extends HTMLElement {
             <div class="tabs">
               <button class="tab ${this._tab === "energy" ? "active" : ""}" data-tab="energy">⚡ Rustscherm &amp; Energie</button>
               <button class="tab ${this._tab === "general" ? "active" : ""}" data-tab="general">🖥 Algemeen &amp; Scherminstellingen</button>
+              <button class="tab ${this._tab === "ota" ? "active" : ""}" data-tab="ota">⬆️ Firmware &amp; OTA</button>
             </div>
 
-            ${this._tab === "energy" ? this._renderEnergyTab(d, haDefaults) : this._renderGeneralTab(d, areas, mediaPlayers, widgetEntities)}
+            ${
+              this._tab === "energy"
+                ? this._renderEnergyTab(d, haDefaults)
+                : this._tab === "ota"
+                  ? this._renderOtaTab(profiles)
+                  : this._renderGeneralTab(d, areas, mediaPlayers, widgetEntities)
+            }
           `
           }
         `
@@ -1476,7 +1589,11 @@ class HomeControlCenterPanel extends HTMLElement {
 
     onAll("[data-tab]", "click", (_, el) => {
       this._tab = el.getAttribute("data-tab");
-      this._render();
+      if (this._tab === "ota" && !this._ota && !this._otaLoading) {
+        this._loadOta(false);
+      } else {
+        this._render();
+      }
     });
 
     // General tab bindings
@@ -1751,6 +1868,147 @@ class HomeControlCenterPanel extends HTMLElement {
       this._draft.energy.favorites = favs;
       this._markDirty();
     });
+
+    // OTA tab bindings
+    on("#btn-ota-check", "click", () => this._loadOta(true));
+    on("#btn-ota-save", "click", () => {
+      const repoEl = this.shadowRoot.querySelector("#in-ota-repo");
+      const autoEl = this.shadowRoot.querySelector("#in-ota-auto");
+      this._otaAction({
+        action: "save_settings",
+        repo: repoEl ? repoEl.value.trim() : "rhmhendriks/home-control",
+        auto_update: autoEl ? autoEl.checked : false,
+      });
+    });
+    on("#btn-ota-all", "click", () => this._otaAction({ action: "trigger_all" }));
+    onAll("[data-ota-trigger]", "click", (_, el) => {
+      this._otaAction({ action: "trigger", profile_id: el.getAttribute("data-ota-trigger") });
+    });
+    onAll("[data-ota-cancel]", "click", (_, el) => {
+      this._otaAction({ action: "cancel", profile_id: el.getAttribute("data-ota-cancel") });
+    });
+    onAll("[data-ota-file]", "change", (e, el) => {
+      const file = e.target.files?.[0];
+      const pid = el.getAttribute("data-ota-file");
+      if (file && pid) this._uploadOtaBinary(pid, file);
+    });
+  }
+
+  _renderOtaTab(profiles) {
+    const ota = this._ota;
+    const rel = ota?.release;
+    const settings = ota?.settings || { repo: "rhmhendriks/home-control", auto_update: false };
+    const jobs = ota?.jobs || {};
+
+    return `
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Laatste GitHub Firmware Release</h3>
+              <div class="card-sub">Home Assistant downloadt en verifieert (SHA-256) de firmware en stuurt deze lokaal naar het scherm.</div>
+            </div>
+            <button class="btn btn-sm" id="btn-ota-check" ${this._otaLoading ? "disabled" : ""}>
+              ${this._otaLoading ? "Controleren…" : "Nu controleren"}
+            </button>
+          </div>
+          ${
+            !ota && this._otaLoading
+              ? `<div style="opacity:0.7;font-size:13px;">GitHub Releases controleren…</div>`
+              : rel?.ok
+                ? `
+                  <div class="row" style="margin-bottom:10px;">
+                    <span class="badge ok">Versie: ${esc(rel.version)}</span>
+                    ${rel.has_binary ? `<span class="badge ok">home_control.bin (${(rel.bin_size / 1048576).toFixed(2)} MB)</span>` : `<span class="badge warn">Geen .bin in release</span>`}
+                    ${rel.sha256 ? `<span class="badge">SHA-256 ✓</span>` : ""}
+                  </div>
+                  ${rel.notes ? `<div style="font-size:12px;opacity:0.8;white-space:pre-wrap;margin-bottom:12px;max-height:140px;overflow:auto;">${esc(rel.notes)}</div>` : ""}
+                  <div class="row">
+                    <button class="btn btn-primary" id="btn-ota-all" ${!rel.has_binary || this._otaBusy ? "disabled" : ""}>
+                      ⬆️ Alle gekoppelde schermen updaten naar ${esc(rel.version)}
+                    </button>
+                    ${rel.html_url ? `<a class="btn btn-sm" href="${esc(rel.html_url)}" target="_blank" rel="noopener" style="text-decoration:none;">Bekijk op GitHub</a>` : ""}
+                  </div>
+                `
+                : `<div style="font-size:13px;color:#fbbf24;">${esc(rel?.error || "Klik op 'Nu controleren' om de nieuwste release op te halen.")}</div>`
+          }
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">OTA-instellingen</h3>
+              <div class="card-sub">Schermen met v0.2.0+ beschikken over dual-OTA + automatische rollback bij fouten.</div>
+            </div>
+          </div>
+          <div class="field">
+            <label>GitHub repository (eigenaar/repo)</label>
+            <input type="text" id="in-ota-repo" value="${esc(settings.repo)}" placeholder="rhmhendriks/home-control"/>
+          </div>
+          <div class="switch-row">
+            <div>
+              <div style="font-size:13px;font-weight:600;">Automatisch updaten</div>
+              <div style="font-size:11px;opacity:0.7;">Werk gekoppelde schermen (v0.2.0+) automatisch bij zodra er een nieuwe GitHub Release is.</div>
+            </div>
+            <input type="checkbox" id="in-ota-auto" ${settings.auto_update ? "checked" : ""} style="width:20px;height:20px;cursor:pointer;"/>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-ota-save" ${this._otaBusy ? "disabled" : ""}>OTA-instellingen opslaan</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Schermen &amp; Firmware-status</h3>
+            <div class="card-sub">Start een draadloze update per scherm of upload een lokaal gecompileerde home_control.bin.</div>
+          </div>
+        </div>
+        ${
+          profiles.length === 0
+            ? `<div style="opacity:0.65;font-size:13px;">Nog geen schermen geconfigureerd.</div>`
+            : profiles
+                .map((p) => {
+                  const job = jobs[p.id];
+                  const active = job && ["queued", "downloading", "verifying", "rebooting"].includes(job.status);
+                  const pct = job?.progress || 0;
+                  return `
+                    <div class="ring-item">
+                      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+                        <div class="row">
+                          <strong>${esc(p.name)}</strong>
+                          <span class="badge ${p.online ? "ok" : p.paired ? "warn" : ""}">${p.online ? "● Online" : p.paired ? "Offline" : "Niet gekoppeld"}</span>
+                          <span class="badge">Huidige firmware: ${esc(p.firmware || "onbekend")}</span>
+                        </div>
+                        <div class="row">
+                          ${
+                            active
+                              ? `<button class="btn btn-sm btn-danger" data-ota-cancel="${esc(p.id)}">Annuleren</button>`
+                              : `<button class="btn btn-primary btn-sm" data-ota-trigger="${esc(p.id)}" ${!p.paired || !rel?.has_binary || this._otaBusy ? "disabled" : ""}>⬆️ Update naar ${esc(rel?.version || "nieuwste")}</button>`
+                          }
+                          <label class="btn btn-sm" style="cursor:pointer;">
+                            📁 Lokale .bin
+                            <input type="file" accept=".bin" data-ota-file="${esc(p.id)}" style="display:none;"/>
+                          </label>
+                        </div>
+                      </div>
+                      ${
+                        job
+                          ? `<div style="margin-top:6px;">
+                              <div style="font-size:12px;margin-bottom:4px;color:${job.status === "failed" ? "#f87171" : job.status === "done" ? "#4ade80" : "#38bdf8"};">
+                                ${esc(job.message || job.status)} (${pct}%)
+                              </div>
+                              <div style="height:6px;background:rgba(255,255,255,0.1);border-radius:3px;overflow:hidden;">
+                                <div style="height:100%;width:${pct}%;background:${job.status === "failed" ? "#ef4444" : job.status === "done" ? "#22c55e" : "#38bdf8"};transition:width 0.3s;"></div>
+                              </div>
+                            </div>`
+                          : ""
+                      }
+                    </div>`;
+                })
+                .join("")
+        }
+      </div>
+    `;
   }
 }
 

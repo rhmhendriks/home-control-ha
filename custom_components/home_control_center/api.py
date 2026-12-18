@@ -95,6 +95,9 @@ class Bridge:
         self.art_urls: dict[str, str] = {}
         self.art_cache: dict[str, tuple[float, bytes]] = {}
         self.last_seen: dict[str, dict[str, Any]] = {}
+        self.ota_release_cache: dict[str, Any] | None = None
+        self.ota_binaries: dict[str, dict[str, Any]] = {}
+        self.pending_ota: dict[str, dict[str, Any]] = {}
         self.active = True
 
     @property
@@ -123,6 +126,7 @@ class Bridge:
     def register(self) -> None:
         """Register HTTP views once on the Home Assistant HTTP server."""
         from .admin import AdminConfigView, AdminProfileActionView, AdminProfileView  # noqa: PLC0415
+        from .ota import AdminOtaUploadView, AdminOtaView, OtaBinaryView  # noqa: PLC0415
 
         for view_cls in (
             SessionView,
@@ -131,9 +135,12 @@ class Bridge:
             MediaCatalogView,
             MediaArtView,
             ActionView,
+            OtaBinaryView,
             AdminConfigView,
             AdminProfileView,
             AdminProfileActionView,
+            AdminOtaView,
+            AdminOtaUploadView,
         ):
             self.hass.http.register_view(view_cls(self.hass))
 
@@ -226,9 +233,10 @@ class DashboardView(BaseView):
             return json_no_store({"error": "unauthorized"}, 401)
         profile_id, profile = auth
         headers = getattr(request, "headers", {}) or {}
+        fw_ver = str(headers.get("X-HCC-Firmware", ""))[:24] or None
         bridge.last_seen[profile_id] = {
             "ts": time.time(),
-            "fw": str(headers.get("X-HCC-Firmware", ""))[:24] or None,
+            "fw": fw_ver,
         }
         raw_period = request.query.get("period", "day") if hasattr(request, "query") else "day"
         period = raw_period if raw_period in ENERGY_PERIODS else "day"
@@ -239,6 +247,34 @@ class DashboardView(BaseView):
             stat_cache=bridge.stat_cache,
             art_urls=bridge.art_urls,
         )
+
+        # Evaluate optional automatic OTA (only for dual-OTA displays >= v0.2.0) and attach pending OTA directive.
+        from .ota import (  # noqa: PLC0415
+            async_check_github_release,
+            async_fetch_release_binary,
+            build_display_ota_directive,
+            is_newer_version,
+            normalize_ota_settings,
+            parse_semver,
+            queue_ota_for_profile,
+        )
+
+        ota_cfg = normalize_ota_settings(bridge.entry.data.get("ota"))
+        if (
+            ota_cfg["auto_update"]
+            and fw_ver
+            and parse_semver(fw_ver) >= (0, 2, 0)
+            and not bridge.pending_ota.get(profile_id)
+        ):
+            rel = await async_check_github_release(self.hass, bridge, force=False)
+            if rel.get("ok") and rel.get("has_binary") and is_newer_version(rel.get("version"), fw_ver):
+                fw_meta, _ = await async_fetch_release_binary(self.hass, bridge, force_check=False)
+                if fw_meta:
+                    queue_ota_for_profile(bridge, profile_id, fw_meta)
+
+        ota_directive = build_display_ota_directive(bridge, profile_id, fw_ver)
+        if ota_directive:
+            payload["ota"] = ota_directive
         return json_no_store(payload)
 
 
@@ -341,6 +377,12 @@ class ActionView(BaseView):
         period = raw_period if raw_period in ENERGY_PERIODS else "day"
         if not isinstance(entity_id, str) or not isinstance(action, str):
             return json_no_store({"error": "invalid_request"}, 400)
+
+        if action == "ota_status":
+            from .ota import update_ota_progress  # noqa: PLC0415
+
+            job = update_ota_progress(bridge, profile_id, data)
+            return json_no_store({"ok": True, "job": job})
 
         if action == "update_display_settings":
             updated = update_display_settings(profile, data)
