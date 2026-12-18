@@ -86,6 +86,14 @@ api = _load_api_module()
 class FakeArea:
     id: str
     name: str
+    floor_id: str | None = None
+
+
+@dataclass
+class FakeFloor:
+    floor_id: str
+    name: str
+    level: int | None = None
 
 
 @dataclass
@@ -850,6 +858,59 @@ class DashboardAndActionTests(unittest.TestCase):
         b.ota_release_cache = {"ok": True, "version": "v0.2.1", "has_binary": True}
         self.assertEqual(ota_mod.build_ota_available(b, "v0.2.0"), {"latest": "v0.2.1", "has_update": True})
         self.assertEqual(ota_mod.build_ota_available(b, "v0.2.1"), {"latest": "v0.2.1", "has_update": False})
+
+    def test_floors_rooms_and_room_scoped_controls(self) -> None:
+        """Verify HA Floor/Area grouping, live room summaries, room detail projection, and area-scoped actions."""
+        floor_mod = types.ModuleType("homeassistant.helpers.floor_registry")
+        floors = {
+            "f_ground": FakeFloor("f_ground", "Begane grond", 0),
+            "f_first": FakeFloor("f_first", "Eerste verdieping", 1),
+        }
+        floor_reg = FakeRegistry(floors)
+        floor_mod.async_get = lambda _hass: floor_reg
+        sys.modules["homeassistant.helpers.floor_registry"] = floor_mod
+        try:
+            self.hass.area_registry.entities["living"].floor_id = "f_ground"
+            self.hass.area_registry.entities["kitchen"].floor_id = "f_ground"
+            self.hass.area_registry.entities["bedroom"] = FakeArea("bedroom", "Slaapkamer", "f_first")
+            self.hass.area_registry.entities["garden"] = FakeArea("garden", "Tuin", None)
+            self.hass.states.entities["sensor.temp"].attributes["device_class"] = "temperature"
+            self.hass.states.entities["sensor.hum"].attributes["device_class"] = "humidity"
+
+            listing = api.build_floors_and_rooms(self.hass)
+            names = [f["name"] for f in listing["floors"]]
+            self.assertEqual(names, ["Begane grond", "Eerste verdieping", "Overig"])
+            ground = listing["floors"][0]
+            self.assertEqual(ground["level"], 0)
+            self.assertEqual(ground["lights_on"], 1)  # light.plafond is on
+            living_sum = next(r for r in ground["rooms"] if r["id"] == "living")
+            self.assertEqual(living_sum["temp"], "21.5 °C")
+            self.assertEqual(living_sum["humidity"], "48 %")
+            self.assertEqual(living_sum["lights_on"], 1)
+
+            # Room detail mirrors Home layout (auto widgets + media + scenes + lights + switches + devices)
+            detail = api.build_room_detail(self.hass, "living")
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["area"], "Woonkamer")
+            self.assertEqual(detail["media_player"]["id"], "media_player.nest")
+            self.assertEqual([w["id"] for w in detail["widgets"]], ["sensor.temp", "sensor.hum"])
+            self.assertEqual([l["id"] for l in detail["lights"]], ["light.override", "light.plafond"])
+
+            # Action targeting another room (kitchen) succeeds when target_area="kitchen" is explicit
+            self.assertEqual(
+                api.validate_scoped_action(
+                    self.hass, self.profile, "light.keuken", "toggle", target_area="kitchen"
+                ),
+                ("light", "toggle", {"entity_id": "light.keuken"}),
+            )
+            # Still rejected if entity is NOT in the specified target_area
+            self.assertIsNone(
+                api.validate_scoped_action(
+                    self.hass, self.profile, "light.plafond", "toggle", target_area="kitchen"
+                )
+            )
+        finally:
+            sys.modules.pop("homeassistant.helpers.floor_registry", None)
 
 
 if __name__ == "__main__":

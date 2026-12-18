@@ -132,6 +132,8 @@ class Bridge:
             SessionView,
             ClaimView,
             DashboardView,
+            RoomsListView,
+            RoomDetailView,
             MediaCatalogView,
             MediaArtView,
             ActionView,
@@ -280,6 +282,42 @@ class DashboardView(BaseView):
         ota_directive = build_display_ota_directive(bridge, profile_id, fw_ver)
         if ota_directive:
             payload["ota"] = ota_directive
+        return json_no_store(payload)
+
+
+class RoomsListView(BaseView):
+    """Return Home Assistant floors and areas with live climate and lights-on summaries."""
+
+    url = "/api/home_control_center/rooms"
+    name = "api:home_control_center:rooms"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """List all HA floors and rooms for the Kamers graphical selector."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        return json_no_store(build_floors_and_rooms(self.hass))
+
+
+class RoomDetailView(BaseView):
+    """Return Home-style room controls (widgets, media, scenes, lights, switches, devices) for any HA Area."""
+
+    url = "/api/home_control_center/room"
+    name = "api:home_control_center:room"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Project all primary entities belonging to the requested HA Area."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        area_id = request.query.get("area", "") if hasattr(request, "query") else ""
+        if not area_id or len(area_id) > 128:
+            return json_no_store({"error": "invalid_area"}, 400)
+        payload = build_room_detail(self.hass, area_id, art_urls=bridge.art_urls)
+        if payload is None:
+            return json_no_store({"error": "not_found"}, 404)
         return json_no_store(payload)
 
 
@@ -498,8 +536,15 @@ class ActionView(BaseView):
             )
             return json_no_store(payload)
 
+        target_area = data.get("area_id") if isinstance(data.get("area_id"), str) and data.get("area_id") else None
         service_call = validate_scoped_action(
-            self.hass, profile, entity_id, action, data.get("value"), data.get("rgb")
+            self.hass,
+            profile,
+            entity_id,
+            action,
+            data.get("value"),
+            data.get("rgb"),
+            target_area=target_area,
         )
         if not service_call:
             return json_no_store({"error": "forbidden"}, 403)
@@ -511,8 +556,13 @@ class ActionView(BaseView):
             _LOGGER.exception("Failed executing %s.%s for %s", domain, service, entity_id)
             return json_no_store({"error": "service_failed"}, 502)
 
+        if target_area:
+            room_payload = build_room_detail(self.hass, target_area, art_urls=bridge.art_urls)
+            if room_payload is not None:
+                return json_no_store(room_payload)
+
         payload = await async_build_dashboard(
-            self.hass, profile, period=period, stat_cache=bridge.stat_cache
+            self.hass, profile, period=period, stat_cache=bridge.stat_cache, art_urls=bridge.art_urls
         )
         return json_no_store(payload)
 
@@ -1840,8 +1890,9 @@ def validate_scoped_action(
     action: str,
     value: Any = None,
     rgb: Any = None,
+    target_area: str | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
-    """Verify that the entity belongs to the display profile and the action is allowlisted."""
+    """Verify that the entity belongs to the active area (profile or chosen room) and action is allowlisted."""
     if "." not in entity_id:
         return None
     domain = entity_id.split(".", 1)[0]
@@ -1868,7 +1919,13 @@ def validate_scoped_action(
     entry = entities.async_get(entity_id)
     if not entry or entry.disabled_by or entry.hidden_by:
         return None
-    if _effective_area(entry, devices) != profile["area"]:
+    allowed_area = profile["area"]
+    if target_area:
+        areas = area_registry.async_get(hass)
+        if not areas.async_get_area(target_area):
+            return None
+        allowed_area = target_area
+    if _effective_area(entry, devices) != allowed_area:
         return None
 
     if domain == "light" and action in ALLOWED_LIGHT_ACTIONS:
@@ -2005,6 +2062,234 @@ async def async_build_dashboard(
         stat_cache=stat_cache,
         now_local=now_local,
     )
+    return result
+
+
+def _iter_areas(areas_reg: Any) -> list[Any]:
+    """Return all registered Home Assistant areas across HA versions and test stubs."""
+    if hasattr(areas_reg, "async_list_areas"):
+        return list(areas_reg.async_list_areas())
+    raw = getattr(areas_reg, "areas", None)
+    if isinstance(raw, dict):
+        return list(raw.values())
+    return list(getattr(areas_reg, "entities", {}).values())
+
+
+def _iter_floors(hass: Any) -> list[Any]:
+    """Return all registered Home Assistant floors if floor_registry is available."""
+    try:
+        from homeassistant.helpers import floor_registry  # noqa: PLC0415
+
+        reg = floor_registry.async_get(hass)
+        if hasattr(reg, "async_list_floors"):
+            return list(reg.async_list_floors())
+        raw = getattr(reg, "floors", None)
+        if isinstance(raw, dict):
+            return list(raw.values())
+        return list(getattr(reg, "entities", {}).values())
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def build_floors_and_rooms(hass: Any) -> dict[str, Any]:
+    """Build a floor-first list of all HA Areas with live temperature, humidity, and lights-on counts."""
+    areas_reg = area_registry.async_get(hass)
+    devices = device_registry.async_get(hass)
+    entities = entity_registry.async_get(hass)
+
+    all_areas = _iter_areas(areas_reg)
+    all_floors = _iter_floors(hass)
+
+    # Pre-scan primary entities per area once in O(N) for instant response.
+    area_stats: dict[str, dict[str, Any]] = {}
+    for a in all_areas:
+        area_stats[a.id] = {
+            "lights_on": 0,
+            "lights_total": 0,
+            "temp": None,
+            "humidity": None,
+            "entities": 0,
+        }
+
+    for entry in entities.entities.values():
+        if not _is_primary_entity(entry):
+            continue
+        aid = _effective_area(entry, devices)
+        if not aid or aid not in area_stats:
+            continue
+        st = hass.states.get(entry.entity_id)
+        bucket = area_stats[aid]
+        bucket["entities"] += 1
+        domain = entry.entity_id.split(".", 1)[0]
+        if domain == "light":
+            bucket["lights_total"] += 1
+            if st and st.state == "on":
+                bucket["lights_on"] += 1
+        elif domain == "sensor" and st and st.state not in ("unavailable", "unknown", ""):
+            dc = (st.attributes or {}).get("device_class")
+            unit = (st.attributes or {}).get("unit_of_measurement")
+            if bucket["temp"] is None and (dc == "temperature" or unit in ("°C", "°F")):
+                bucket["temp"] = f"{st.state} {unit or '°C'}"
+            elif bucket["humidity"] is None and (dc == "humidity"):
+                bucket["humidity"] = f"{st.state} {unit or '%'}"
+
+    floors_by_id: dict[str, dict[str, Any]] = {}
+    for fl in all_floors:
+        fid = getattr(fl, "floor_id", None) or getattr(fl, "id", None)
+        if not fid:
+            continue
+        lvl = getattr(fl, "level", None)
+        floors_by_id[fid] = {
+            "id": fid,
+            "name": getattr(fl, "name", fid),
+            "level": int(lvl) if isinstance(lvl, (int, float)) else 0,
+            "has_level": isinstance(lvl, (int, float)),
+            "lights_on": 0,
+            "rooms": [],
+        }
+
+    unassigned_rooms: list[dict[str, Any]] = []
+    for a in sorted(all_areas, key=lambda item: item.name.lower()):
+        st = area_stats[a.id]
+        room_obj = {
+            "id": a.id,
+            "name": a.name,
+            "lights_on": st["lights_on"],
+            "lights_total": st["lights_total"],
+            "temp": st["temp"],
+            "humidity": st["humidity"],
+            "entities": st["entities"],
+        }
+        fid = getattr(a, "floor_id", None)
+        if fid and fid in floors_by_id:
+            floors_by_id[fid]["rooms"].append(room_obj)
+            floors_by_id[fid]["lights_on"] += st["lights_on"]
+        else:
+            unassigned_rooms.append(room_obj)
+
+    ordered_floors = [f for f in floors_by_id.values() if f["rooms"]]
+    ordered_floors.sort(
+        key=lambda f: (not f["has_level"], f["level"] < 0, f["level"], f["name"].lower())
+    )
+    if unassigned_rooms:
+        ordered_floors.append(
+            {
+                "id": "__other__",
+                "name": "Overig" if ordered_floors else "Alle ruimtes",
+                "level": -1,
+                "has_level": False,
+                "lights_on": sum(r["lights_on"] for r in unassigned_rooms),
+                "rooms": unassigned_rooms,
+            }
+        )
+
+    out_floors = [
+        {
+            "id": f["id"],
+            "name": f["name"],
+            "level": f["level"],
+            "lights_on": f["lights_on"],
+            "rooms": f["rooms"][:12],
+        }
+        for f in ordered_floors[:8]
+    ]
+    return {"floors": out_floors}
+
+
+def build_room_detail(
+    hass: Any,
+    area_id: str,
+    art_urls: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Project a single HA Area with the exact same layout as Home (widgets, media, scenes, lights, switches, devices)."""
+    areas = area_registry.async_get(hass)
+    area = areas.async_get_area(area_id)
+    if not area:
+        return None
+    entities = entity_registry.async_get(hass)
+    devices = device_registry.async_get(hass)
+
+    result: dict[str, Any] = {
+        "area_id": area_id,
+        "area": area.name,
+        "media_player": None,
+        "widgets": [],
+        "scenes": [],
+        "lights": [],
+        "switches": [],
+        "devices": [],
+    }
+    used: set[str] = set()
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    temp_widget: dict[str, Any] | None = None
+    hum_widget: dict[str, Any] | None = None
+    first_mp: dict[str, Any] | None = None
+
+    for entry in entities.entities.values():
+        if not _is_primary_entity(entry):
+            continue
+        if _effective_area(entry, devices) != area_id:
+            continue
+        domain = entry.entity_id.split(".", 1)[0]
+        if domain == "media_player" and first_mp is None:
+            mp_obj = _serialize_entity(hass, entities, entry.entity_id, include_media=True)
+            if mp_obj:
+                if art_urls is not None:
+                    st = hass.states.get(entry.entity_id)
+                    pic = (st.attributes or {}).get("entity_picture") if st else None
+                    if isinstance(pic, str) and pic:
+                        art_ref = pic if pic.startswith(("http://", "https://")) else f"entity:{entry.entity_id}"
+                        ak = register_art(art_urls, art_ref)
+                        if ak:
+                            mp_obj["art"] = ak
+                first_mp = mp_obj
+                used.add(entry.entity_id)
+                continue
+        if domain == "sensor":
+            st = hass.states.get(entry.entity_id)
+            dc = (st.attributes or {}).get("device_class") if st else None
+            if dc == "temperature" and temp_widget is None:
+                obj = _serialize_entity(hass, entities, entry.entity_id)
+                if obj and obj["state"] is not None:
+                    temp_widget = obj
+                    used.add(entry.entity_id)
+                    continue
+            if dc == "humidity" and hum_widget is None:
+                obj = _serialize_entity(hass, entities, entry.entity_id)
+                if obj and obj["state"] is not None:
+                    hum_widget = obj
+                    used.add(entry.entity_id)
+                    continue
+        obj = _serialize_entity(
+            hass, entities, entry.entity_id, include_light=(domain == "light")
+        )
+        if obj:
+            candidates.append((domain, obj))
+
+    if first_mp:
+        result["media_player"] = first_mp
+    if temp_widget:
+        result["widgets"].append(temp_widget)
+    if hum_widget:
+        result["widgets"].append(hum_widget)
+
+    candidates.sort(key=lambda pair: (pair[1]["state"] is None, pair[1]["name"].lower(), pair[1]["id"]))
+    for domain, obj in candidates:
+        if len(used) >= 48:
+            break
+        if obj["id"] in used:
+            continue
+        if domain == "light":
+            group = "lights"
+        elif domain == "switch":
+            group = "switches"
+        elif domain == "scene":
+            group = "scenes"
+        else:
+            group = "devices"
+        result[group].append(obj)
+        used.add(obj["id"])
+
     return result
 
 
