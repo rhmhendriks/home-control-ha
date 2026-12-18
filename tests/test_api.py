@@ -846,6 +846,11 @@ class DashboardAndActionTests(unittest.TestCase):
         self.assertIsNone(done_dir)
         self.assertEqual(b.pending_ota["p1"]["status"], "done")
 
+        # Availability summary for display's Meer page
+        b.ota_release_cache = {"ok": True, "version": "v0.2.1", "has_binary": True}
+        self.assertEqual(ota_mod.build_ota_available(b, "v0.2.0"), {"latest": "v0.2.1", "has_update": True})
+        self.assertEqual(ota_mod.build_ota_available(b, "v0.2.1"), {"latest": "v0.2.1", "has_update": False})
+
 
 if __name__ == "__main__":
     unittest.main()

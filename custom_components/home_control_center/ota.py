@@ -293,6 +293,16 @@ def update_ota_progress(bridge: Any, profile_id: str, data: dict[str, Any]) -> d
     return cur
 
 
+def build_ota_available(bridge: Any, current_fw: str | None) -> dict[str, Any]:
+    """Summarize cached GitHub Release availability for display on the panel's Meer page."""
+    rel = bridge.ota_release_cache
+    if not rel or not rel.get("ok") or not rel.get("version"):
+        return {"latest": None, "has_update": False}
+    latest = str(rel["version"])
+    has_update = bool(rel.get("has_binary") and is_newer_version(latest, current_fw))
+    return {"latest": latest, "has_update": has_update}
+
+
 def build_display_ota_directive(bridge: Any, profile_id: str, current_fw: str | None) -> dict[str, Any] | None:
     """Return an OTA directive for the dashboard JSON if an update should start on this display."""
     job = bridge.pending_ota.get(profile_id)

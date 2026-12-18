@@ -253,11 +253,15 @@ class DashboardView(BaseView):
             async_check_github_release,
             async_fetch_release_binary,
             build_display_ota_directive,
+            build_ota_available,
             is_newer_version,
             normalize_ota_settings,
             parse_semver,
             queue_ota_for_profile,
         )
+
+        if bridge.ota_release_cache is None and hasattr(self.hass, "async_create_task"):
+            self.hass.async_create_task(async_check_github_release(self.hass, bridge, force=False))
 
         ota_cfg = normalize_ota_settings(bridge.entry.data.get("ota"))
         if (
@@ -272,6 +276,7 @@ class DashboardView(BaseView):
                 if fw_meta:
                     queue_ota_for_profile(bridge, profile_id, fw_meta)
 
+        payload["ota_available"] = build_ota_available(bridge, fw_ver)
         ota_directive = build_display_ota_directive(bridge, profile_id, fw_ver)
         if ota_directive:
             payload["ota"] = ota_directive
@@ -383,6 +388,38 @@ class ActionView(BaseView):
 
             job = update_ota_progress(bridge, profile_id, data)
             return json_no_store({"ok": True, "job": job})
+
+        if action in ("check_ota", "start_ota"):
+            from .ota import (  # noqa: PLC0415
+                async_check_github_release,
+                async_fetch_release_binary,
+                build_display_ota_directive,
+                build_ota_available,
+                queue_ota_for_profile,
+            )
+
+            headers = getattr(request, "headers", {}) or {}
+            fw_ver = str(headers.get("X-HCC-Firmware", ""))[:24] or None
+            if action == "check_ota":
+                await async_check_github_release(self.hass, bridge, force=True)
+            else:
+                fw_meta, err = await async_fetch_release_binary(self.hass, bridge, force_check=True)
+                if err or not fw_meta:
+                    return json_no_store({"error": "ota_unavailable", "message": err or "Update niet beschikbaar."}, 400)
+                queue_ota_for_profile(bridge, profile_id, fw_meta)
+
+            payload = await async_build_dashboard(
+                self.hass,
+                profile,
+                period=period,
+                stat_cache=bridge.stat_cache,
+                art_urls=bridge.art_urls,
+            )
+            payload["ota_available"] = build_ota_available(bridge, fw_ver)
+            ota_directive = build_display_ota_directive(bridge, profile_id, fw_ver)
+            if ota_directive:
+                payload["ota"] = ota_directive
+            return json_no_store(payload)
 
         if action == "update_display_settings":
             updated = update_display_settings(profile, data)
