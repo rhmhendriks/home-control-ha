@@ -102,6 +102,9 @@ class Bridge:
         self.pending_screenshot: dict[str, float] = {}
         self.last_screenshot: dict[str, bytes] = {}
         self.last_screenshot_meta: dict[str, dict[str, Any]] = {}
+        self.pending_logs: dict[str, float] = {}
+        self.last_logs: dict[str, str] = {}
+        self.last_logs_meta: dict[str, dict[str, Any]] = {}
         self.active = True
 
     @property
@@ -156,6 +159,9 @@ class Bridge:
             ScreenshotUploadView,
             AdminScreenshotView,
             AdminScreenshotRequestView,
+            DeviceLogsUploadView,
+            AdminDeviceLogsView,
+            AdminDeviceLogsRequestView,
         ):
             self.hass.http.register_view(view_cls(self.hass))
 
@@ -301,6 +307,11 @@ class DashboardView(BaseView):
             payload["capture_screenshot"] = True
         elif req_ts:
             bridge.pending_screenshot.pop(profile_id, None)
+        log_req_ts = bridge.pending_logs.get(profile_id, 0.0)
+        if log_req_ts and (time.monotonic() - log_req_ts) < 30.0:
+            payload["upload_logs"] = True
+        elif log_req_ts:
+            bridge.pending_logs.pop(profile_id, None)
         return json_no_store(payload)
 
 
@@ -403,6 +414,94 @@ class AdminScreenshotRequestView(BaseView):
         if not pid:
             return json_no_store({"error": "no_profile"}, 404)
         bridge.pending_screenshot[pid] = time.monotonic()
+        return json_no_store({"ok": True, "profile_id": pid})
+
+
+class DeviceLogsUploadView(BaseView):
+    """Receive an on-demand diagnostic log ring buffer snapshot from an authenticated display."""
+
+    url = "/api/home_control_center/logs"
+    name = "api:home_control_center:logs"
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Store the latest diagnostic log text uploaded by a display."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        profile_id, profile = auth
+        raw = await request.read()
+        if not raw or len(raw) > 65536:
+            return json_no_store({"error": "invalid_logs"}, 400)
+        text = raw.decode("utf-8", errors="replace")
+        q = getattr(request, "query", {}) or {}
+        headers = getattr(request, "headers", {}) or {}
+        bridge.last_logs[profile_id] = text
+        bridge.last_logs_meta[profile_id] = {
+            "profile_id": profile_id,
+            "name": profile.get("name", profile_id),
+            "fw": str(headers.get("X-HCC-Firmware", ""))[:24] or None,
+            "reset": str(q.get("reset", ""))[:24] or None,
+            "bytes": len(raw),
+            "ts": time.time(),
+        }
+        bridge.pending_logs.pop(profile_id, None)
+        return json_no_store({"ok": True, "bytes": len(raw)})
+
+
+class AdminDeviceLogsView(BaseView):
+    """Serve the latest uploaded display diagnostic logs to HA admins."""
+
+    url = "/api/home_control_center/admin/logs"
+    name = "api:home_control_center:admin:logs"
+    requires_auth = True
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Return JSON or ?format=text diagnostic log dump for the selected profile."""
+        user = request.get("hass_user") if hasattr(request, "get") else None
+        if not user or not getattr(user, "is_admin", False):
+            return json_no_store({"error": "forbidden"}, 403)
+        bridge = current(self.hass)
+        if not bridge:
+            return json_no_store({"error": "not_loaded"}, 503)
+        q = getattr(request, "query", {}) or {}
+        pid = str(q.get("profile_id", ""))
+        if not pid:
+            pid = next(iter(bridge.last_logs_meta.keys()), "") or next(iter(bridge.profiles.keys()), "")
+        text = bridge.last_logs.get(pid, "")
+        meta = bridge.last_logs_meta.get(pid)
+        pending_ts = bridge.pending_logs.get(pid, 0.0)
+        pending = bool(pending_ts and (time.monotonic() - pending_ts) < 30.0)
+        if q.get("format") == "text":
+            return web.Response(body=text, content_type="text/plain", headers={"Cache-Control": "no-store"})
+        return json_no_store({"has_logs": bool(text), "pending": pending, "meta": meta, "logs": text})
+
+
+class AdminDeviceLogsRequestView(BaseView):
+    """Queue an on-demand diagnostic log upload on the next display poll."""
+
+    url = "/api/home_control_center/admin/logs/request"
+    name = "api:home_control_center:admin:logs:request"
+    requires_auth = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Mark the display profile so it uploads its log ring buffer on its next poll."""
+        user = request.get("hass_user") if hasattr(request, "get") else None
+        if not user or not getattr(user, "is_admin", False):
+            return json_no_store({"error": "forbidden"}, 403)
+        bridge = current(self.hass)
+        if not bridge:
+            return json_no_store({"error": "not_loaded"}, 503)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        pid = str((body or {}).get("profile_id", ""))
+        if not pid or pid not in bridge.profiles:
+            pid = next(iter(bridge.profiles.keys()), "")
+        if not pid:
+            return json_no_store({"error": "no_profile"}, 404)
+        bridge.pending_logs[pid] = time.monotonic()
         return json_no_store({"ok": True, "profile_id": pid})
 
 

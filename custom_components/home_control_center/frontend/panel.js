@@ -242,6 +242,35 @@ class HomeControlCenterPanel extends HTMLElement {
     }
   }
 
+  async _requestDeviceLogs() {
+    if (!this._hass) return;
+    const pid = this._selectedId || "";
+    this._logsBusy = true;
+    const prevTs = this._logsMeta?.ts || 0;
+    this._render();
+    try {
+      await this._hass.callApi("POST", "home_control_center/admin/logs/request", { profile_id: pid });
+      for (let i = 0; i < 14; i++) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const q = pid ? `?profile_id=${encodeURIComponent(pid)}` : "";
+        const info = await this._hass.callApi("GET", `home_control_center/admin/logs${q}`);
+        if (info.has_logs) {
+          this._logsText = info.logs || "";
+          this._logsMeta = info.meta || null;
+          if (info.meta?.ts && info.meta.ts !== prevTs) {
+            this._showToast("Scherm-logs ontvangen!");
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      this._showToast(`Logs ophalen mislukt: ${err?.message || err}`, true);
+    } finally {
+      this._logsBusy = false;
+      this._render();
+    }
+  }
+
   async _loadOta(force = false) {
     if (!this._hass) return;
     this._otaLoading = true;
@@ -1285,6 +1314,7 @@ class HomeControlCenterPanel extends HTMLElement {
           </div>
           <div class="row">
             <button class="btn btn-primary btn-sm" id="btn-take-screenshot" ${this._shotBusy ? "disabled" : ""}>${this._shotBusy ? "Bezig…" : "Maak screenshot"}</button>
+            <button class="btn btn-sm" id="btn-fetch-logs" ${this._logsBusy ? "disabled" : ""}>${this._logsBusy ? "Logs laden…" : "📋 Logs ophalen"}</button>
             ${this._shotUrl ? `<a class="btn btn-sm" href="${this._shotUrl}" download="home-control-screenshot.jpg" style="text-decoration:none;">Download .jpg</a>` : ""}
           </div>
         </div>
@@ -1297,6 +1327,16 @@ class HomeControlCenterPanel extends HTMLElement {
                 </div>
               </div>`
             : `<div style="font-size:12px;opacity:0.7;">${this._shotPending ? "Wachten tot het scherm de screenshot uploadt (meestal 2–5 sec)…" : "Nog geen screenshot opgehaald."}</div>`
+        }
+        ${
+          this._logsText
+            ? `<div style="margin-top:12px;">
+                <div style="font-size:12px;opacity:0.75;margin-bottom:4px;">
+                  Logs · fw <strong>${esc(this._logsMeta?.fw || "?")}</strong> · reset: <strong>${esc(this._logsMeta?.reset || "?")}</strong> · ${this._logsMeta?.ts ? new Date(this._logsMeta.ts * 1000).toLocaleTimeString("nl-NL") : ""}
+                </div>
+                <pre style="max-height:220px;overflow:auto;background:#0b0d11;border:1px solid var(--divider-color,rgba(255,255,255,0.12));border-radius:10px;padding:10px;font-size:11px;line-height:1.4;margin:0;white-space:pre-wrap;word-break:break-word;">${esc(this._logsText)}</pre>
+              </div>`
+            : ""
         }
       </div>
       <div class="grid-2">
@@ -1782,6 +1822,9 @@ class HomeControlCenterPanel extends HTMLElement {
     });
     on("#btn-take-screenshot", "click", () => {
       this._requestScreenshot();
+    });
+    on("#btn-fetch-logs", "click", () => {
+      this._requestDeviceLogs();
     });
     onAll("[data-del-radio]", "click", (_, el) => {
       this._profileAction("remove_radio_favorite", { media_id: el.getAttribute("data-del-radio") });
@@ -2294,6 +2337,11 @@ class HomeControlCenterPanel extends HTMLElement {
     const jobs = ota?.jobs || {};
 
     return `
+      <div class="card" style="margin-bottom:16px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.08);">
+        <div style="font-size:13px;line-height:1.45;">
+          <strong>⚠️ Let op vóór het updaten:</strong> Tijdens het wissen en schrijven van de flash kan het scherm kort <strong>blauw knipperen</strong> (hetzelfde blauw als bij een herstart). Dat is normaal op het MIPI-DSI-scherm — <strong>haal de stroom niet van het scherm</strong> totdat het automatisch opnieuw is opgestart.
+        </div>
+      </div>
       <div class="grid-2">
         <div class="card">
           <div class="card-header">
