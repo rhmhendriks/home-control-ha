@@ -37,10 +37,20 @@ MAX_ENERGY_CIRCLES = 6
 MAX_ENERGY_STATS = 4
 MAX_ENERGY_DEVICES = 20
 MAX_ENERGY_FAVORITES = 2
-ENERGY_LAYOUTS = ("auto", "single_row", "grid_2", "grid_3")
+MAX_SECONDARY_RINGS = 5
+MAX_ENERGY_BARS = 3
+ENERGY_LAYOUTS = ("hw_left", "hero_center", "hero_top", "grid_even", "auto", "single_row", "grid_2", "grid_3")
 ENERGY_PERIODS = ("day", "week", "month", "year")
+ALLOWED_ROTATIONS = (0, 90, 180, 270)
+DEFAULT_HERO_GOAL = 5000.0
+DEFAULT_SOLAR_GOAL = 3000.0
+DEFAULT_IMPORT_COLOR = "#A855F7"
+DEFAULT_EXPORT_COLOR = "#22C55E"
+DEFAULT_SOLAR_COLOR = "#F59E0B"
+RING_DEFAULT_COLORS = ("#38BDF8", "#F43F5E", "#34D399", "#F59E0B", "#FB923C")
+BAR_DEFAULT_COLORS = ("#E2E8F0", "#22C55E", "#FB923C")
 STAT_CACHE_TTL = 30.0
-MAX_BODY_BYTES = 2048
+MAX_BODY_BYTES = 16384
 
 ALLOWED_LIGHT_ACTIONS = {"toggle", "turn_on", "turn_off", "set_brightness", "set_kelvin", "set_rgb"}
 ALLOWED_SWITCH_ACTIONS = {"toggle", "turn_on", "turn_off"}
@@ -84,6 +94,7 @@ class Bridge:
         self.radio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.art_urls: dict[str, str] = {}
         self.art_cache: dict[str, tuple[float, bytes]] = {}
+        self.last_seen: dict[str, dict[str, Any]] = {}
         self.active = True
 
     @property
@@ -111,6 +122,8 @@ class Bridge:
 
     def register(self) -> None:
         """Register HTTP views once on the Home Assistant HTTP server."""
+        from .admin import AdminConfigView, AdminProfileActionView, AdminProfileView  # noqa: PLC0415
+
         for view_cls in (
             SessionView,
             ClaimView,
@@ -118,6 +131,9 @@ class Bridge:
             MediaCatalogView,
             MediaArtView,
             ActionView,
+            AdminConfigView,
+            AdminProfileView,
+            AdminProfileActionView,
         ):
             self.hass.http.register_view(view_cls(self.hass))
 
@@ -208,7 +224,12 @@ class DashboardView(BaseView):
         auth = bridge.authenticate(request) if bridge else None
         if not auth:
             return json_no_store({"error": "unauthorized"}, 401)
-        _, profile = auth
+        profile_id, profile = auth
+        headers = getattr(request, "headers", {}) or {}
+        bridge.last_seen[profile_id] = {
+            "ts": time.time(),
+            "fw": str(headers.get("X-HCC-Firmware", ""))[:24] or None,
+        }
         raw_period = request.query.get("period", "day") if hasattr(request, "query") else "day"
         period = raw_period if raw_period in ENERGY_PERIODS else "day"
         payload = await async_build_dashboard(
@@ -321,6 +342,22 @@ class ActionView(BaseView):
         if not isinstance(entity_id, str) or not isinstance(action, str):
             return json_no_store({"error": "invalid_request"}, 400)
 
+        if action == "update_display_settings":
+            updated = update_display_settings(profile, data)
+            if updated is None:
+                return json_no_store({"error": "invalid_request"}, 400)
+            profiles = dict(bridge.profiles)
+            profiles[profile_id] = updated
+            bridge.save(profiles)
+            payload = await async_build_dashboard(
+                self.hass,
+                updated,
+                period=period,
+                stat_cache=bridge.stat_cache,
+                art_urls=bridge.art_urls,
+            )
+            return json_no_store(payload)
+
         if action == "toggle_energy_favorite":
             ha_sources = await _async_get_ha_energy_sources(self.hass)
             entities = entity_registry.async_get(self.hass)
@@ -399,6 +436,342 @@ class ActionView(BaseView):
             self.hass, profile, period=period, stat_cache=bridge.stat_cache
         )
         return json_no_store(payload)
+
+
+def sanitize_hex_color(value: Any, fallback: str) -> str:
+    """Validate a #RRGGBB hex color string, returning uppercase fallback if invalid."""
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) == 7 and s.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in s[1:]):
+            return s.upper()
+    return fallback
+
+
+def default_goal_for_unit(unit: str | None) -> float:
+    """Choose a sensible default gauge full-scale goal based on sensor unit."""
+    u = (unit or "").strip()
+    if u == "W":
+        return 3000.0
+    if u == "kW":
+        return 5.0
+    if u == "kWh":
+        return 25.0
+    if u == "Wh":
+        return 25000.0
+    if u in ("m³", "m3"):
+        return 10.0
+    if u in ("L", "l"):
+        return 500.0
+    if u in ("°C", "C"):
+        return 30.0
+    if u == "%":
+        return 100.0
+    if u in ("€", "EUR"):
+        return 20.0
+    return 100.0
+
+
+def normalize_display_settings(raw: Any) -> dict[str, int]:
+    """Normalize display hardware settings (rotation, brightness, idle_timeout_s)."""
+    src = raw if isinstance(raw, dict) else {}
+    rot = src.get("rotation", 0)
+    try:
+        rot_int = int(rot)
+    except (TypeError, ValueError):
+        rot_int = 0
+    if rot_int not in ALLOWED_ROTATIONS:
+        rot_int = 0
+
+    try:
+        bright = int(round(float(src.get("brightness", 100))))
+    except (TypeError, ValueError):
+        bright = 100
+    bright = max(10, min(100, bright))
+
+    try:
+        timeout = int(round(float(src.get("idle_timeout_s", 60))))
+    except (TypeError, ValueError):
+        timeout = 60
+    timeout = max(15, min(600, timeout))
+
+    return {"rotation": rot_int, "brightness": bright, "idle_timeout_s": timeout}
+
+
+def update_display_settings(profile: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any] | None:
+    """Apply validated display setting updates sent from the display itself."""
+    cur = normalize_display_settings(profile.get("display"))
+    changed = False
+    if "rotation" in patch:
+        try:
+            rot = int(patch["rotation"])
+        except (TypeError, ValueError):
+            return None
+        if rot not in ALLOWED_ROTATIONS:
+            return None
+        cur["rotation"] = rot
+        changed = True
+    if "brightness" in patch:
+        try:
+            bright = int(round(float(patch["brightness"])))
+        except (TypeError, ValueError):
+            return None
+        if not (10 <= bright <= 100):
+            return None
+        cur["brightness"] = bright
+        changed = True
+    if "idle_timeout_s" in patch:
+        try:
+            timeout = int(round(float(patch["idle_timeout_s"])))
+        except (TypeError, ValueError):
+            return None
+        if not (15 <= timeout <= 600):
+            return None
+        cur["idle_timeout_s"] = timeout
+        changed = True
+    if not changed:
+        return None
+    return {**profile, "display": cur}
+
+
+def _to_watts(value: float | None, unit: str | None) -> tuple[float | None, str]:
+    """Convert kW readings to W so power hero/solar gauges stay consistent in W."""
+    if value is None:
+        return None, "W"
+    if (unit or "").strip() == "kW":
+        return round(value * 1000.0, 1), "W"
+    return round(value, 1), (unit or "W")
+
+
+def _compute_progress(value: float | None, goal: float) -> int:
+    """Compute integer percentage 0..100 for a ring/bar relative to its positive goal."""
+    if value is None or goal <= 0.0:
+        return 0
+    return max(0, min(100, int(round((abs(value) / goal) * 100.0))))
+
+
+def _build_ambient_energy_gauges(
+    hass: Any,
+    entities: Any,
+    cfg: dict[str, Any],
+    today_stats: dict[str, list[dict[str, Any]]],
+    grid_power_id: str | None,
+    solar_power_id: str | None,
+    grid_w: float | None,
+    solar_w: float | None,
+    home_w: float | None,
+    today_grid_kwh: float | None,
+    today_return_kwh: float | None,
+    today_gas_m3: float | None,
+    today_water_m3: float | None,
+    today_cost_eur: float | None,
+    ha_sources: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build HomeWizard-style hero ring, optional solar mini-ring, secondary rings (0-5), and bars (0-3)."""
+    hero_cfg = cfg.get("hero") if isinstance(cfg.get("hero"), dict) else {}
+    hero_eid = hero_cfg.get("entity_id") or grid_power_id
+    try:
+        hero_goal = float(hero_cfg.get("goal", DEFAULT_HERO_GOAL))
+    except (TypeError, ValueError):
+        hero_goal = DEFAULT_HERO_GOAL
+    if hero_goal <= 0.0:
+        hero_goal = DEFAULT_HERO_GOAL
+    import_color = sanitize_hex_color(hero_cfg.get("import_color"), DEFAULT_IMPORT_COLOR)
+    export_color = sanitize_hex_color(hero_cfg.get("export_color"), DEFAULT_EXPORT_COLOR)
+
+    hero_raw: float | None = None
+    hero_unit = "W"
+    hero_name = "Energie"
+    if hero_eid:
+        st = hass.states.get(hero_eid)
+        if st:
+            hero_name = st.name or hero_name
+            unit_raw = st.attributes.get("unit_of_measurement")
+            hero_raw, hero_unit = _to_watts(_float_state(hass, hero_eid), unit_raw)
+    if hero_raw is None and grid_w is not None:
+        hero_raw = round(grid_w, 1)
+        hero_unit = "W"
+    elif hero_raw is None and home_w is not None:
+        hero_raw = round(home_w, 1)
+        hero_unit = "W"
+
+    exporting = hero_raw is not None and hero_raw < 0.0
+    hero_abs = abs(hero_raw) if hero_raw is not None else None
+    if hero_abs is None:
+        hero_state_str: str | None = None
+    elif hero_unit == "W":
+        hero_state_str = f"{int(round(hero_abs))}"
+    else:
+        hero_state_str = _format_period_value(hero_abs, hero_unit)
+
+    hero = {
+        "id": hero_eid or "energy.hero_w",
+        "name": hero_name,
+        "state": hero_state_str,
+        "unit": hero_unit,
+        "numeric": hero_raw,
+        "goal": hero_goal,
+        "progress": _compute_progress(hero_raw, hero_goal),
+        "exporting": exporting,
+        "color": export_color if exporting else import_color,
+        "import_color": import_color,
+        "export_color": export_color,
+        "today_import_kwh": round(today_grid_kwh, 2) if today_grid_kwh is not None else None,
+        "today_export_kwh": round(today_return_kwh, 2) if today_return_kwh is not None else None,
+    }
+
+    # Optional Solar mini-ring (diagonally above hero with dotted line).
+    solar_cfg = cfg.get("solar") if isinstance(cfg.get("solar"), dict) else {}
+    solar_eid = solar_cfg.get("entity_id") or None
+    solar_enabled = bool(solar_cfg.get("enabled")) and bool(solar_eid or solar_power_id)
+    if solar_enabled and not solar_eid:
+        solar_eid = solar_power_id
+    try:
+        solar_goal = float(solar_cfg.get("goal", DEFAULT_SOLAR_GOAL))
+    except (TypeError, ValueError):
+        solar_goal = DEFAULT_SOLAR_GOAL
+    if solar_goal <= 0.0:
+        solar_goal = DEFAULT_SOLAR_GOAL
+    solar_color = sanitize_hex_color(solar_cfg.get("color"), DEFAULT_SOLAR_COLOR)
+
+    solar_val: float | None = None
+    solar_name = "Zon"
+    if solar_enabled and solar_eid:
+        st = hass.states.get(solar_eid)
+        unit_raw = st.attributes.get("unit_of_measurement") if st else "W"
+        if st and getattr(st, "name", None):
+            solar_name = st.name
+        solar_val, _ = _to_watts(_float_state(hass, solar_eid), unit_raw)
+        if solar_val is not None and solar_val < 0.0:
+            solar_val = 0.0
+    elif solar_enabled and solar_w is not None:
+        solar_val = max(0.0, round(solar_w, 1))
+
+    solar_ring = {
+        "enabled": solar_enabled,
+        "id": solar_eid or "",
+        "name": solar_name,
+        "state": f"{int(round(solar_val))}" if solar_val is not None else ("0" if solar_enabled else None),
+        "unit": "W",
+        "numeric": solar_val,
+        "goal": solar_goal,
+        "progress": _compute_progress(solar_val, solar_goal),
+        "color": solar_color,
+    }
+
+    def _build_gauge_list(
+        raw_items: list[Any],
+        max_items: int,
+        palette: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items[:max_items]):
+            if isinstance(item, str):
+                eid = item
+                custom_label = ""
+                raw_goal = None
+                raw_color = None
+            elif isinstance(item, dict):
+                eid = item.get("entity_id") or item.get("id") or ""
+                custom_label = str(item.get("label") or "").strip()[:32]
+                raw_goal = item.get("goal")
+                raw_color = item.get("color")
+            else:
+                continue
+            if not isinstance(eid, str) or not eid:
+                continue
+            obj = _serialize_entity(hass, entities, eid)
+            if not obj:
+                continue
+            obj = _apply_cumulative_delta(obj, hass, today_stats, "day")
+            unit = obj.get("unit")
+            try:
+                goal = float(raw_goal) if raw_goal is not None else default_goal_for_unit(unit)
+            except (TypeError, ValueError):
+                goal = default_goal_for_unit(unit)
+            if goal <= 0.0:
+                goal = default_goal_for_unit(unit)
+            numeric: float | None = None
+            if obj.get("state") is not None:
+                try:
+                    numeric = float(obj["state"])
+                except (TypeError, ValueError):
+                    numeric = None
+            color = sanitize_hex_color(raw_color, palette[idx % len(palette)])
+            out.append(
+                {
+                    "id": eid,
+                    "name": custom_label or obj["name"],
+                    "state": obj["state"],
+                    "unit": unit,
+                    "scope": obj.get("scope", "live"),
+                    "numeric": numeric,
+                    "goal": goal,
+                    "progress": _compute_progress(numeric, goal),
+                    "color": color,
+                }
+            )
+        return out
+
+    if isinstance(cfg.get("rings"), list):
+        rings = _build_gauge_list(cfg["rings"], MAX_SECONDARY_RINGS, RING_DEFAULT_COLORS)
+    elif cfg.get("circles"):
+        # Legacy migration: expose non-hero configured circles as proportional secondary rings.
+        legacy_ids = [cid for cid in cfg["circles"] if cid != hero_eid][:MAX_SECONDARY_RINGS]
+        rings = _build_gauge_list(legacy_ids, MAX_SECONDARY_RINGS, RING_DEFAULT_COLORS)
+    else:
+        # Auto-populate up to 3 clean HomeWizard-style secondary rings from HA Energy.
+        rings = []
+        gas_ids = (ha_sources or {}).get("gas") or []
+        water_ids = (ha_sources or {}).get("water") or []
+        if today_water_m3 is not None or water_ids:
+            w_val = today_water_m3
+            rings.append(
+                {
+                    "id": water_ids[0] if water_ids else "energy.water_m3",
+                    "name": "Water",
+                    "state": _format_period_value(w_val, "m³") if w_val is not None else None,
+                    "unit": "m³",
+                    "scope": "day",
+                    "numeric": w_val,
+                    "goal": 0.5,
+                    "progress": _compute_progress(w_val, 0.5),
+                    "color": RING_DEFAULT_COLORS[0],
+                }
+            )
+        if today_gas_m3 is not None or gas_ids:
+            g_val = today_gas_m3
+            rings.append(
+                {
+                    "id": gas_ids[0] if gas_ids else "energy.gas_m3",
+                    "name": "Gas",
+                    "state": _format_period_value(g_val, "m³") if g_val is not None else None,
+                    "unit": "m³",
+                    "scope": "day",
+                    "numeric": g_val,
+                    "goal": 10.0,
+                    "progress": _compute_progress(g_val, 10.0),
+                    "color": RING_DEFAULT_COLORS[1],
+                }
+            )
+        if today_cost_eur is not None:
+            rings.append(
+                {
+                    "id": "energy.cost_eur",
+                    "name": "Kosten",
+                    "state": f"{today_cost_eur:.2f}",
+                    "unit": "€",
+                    "scope": "day",
+                    "numeric": today_cost_eur,
+                    "goal": 20.0,
+                    "progress": _compute_progress(today_cost_eur, 20.0),
+                    "color": RING_DEFAULT_COLORS[2],
+                }
+            )
+
+    raw_bars = cfg.get("bars") if isinstance(cfg.get("bars"), list) else []
+    bars = _build_gauge_list(raw_bars, MAX_ENERGY_BARS, BAR_DEFAULT_COLORS)
+
+    return hero, solar_ring, rings, bars
 
 
 def toggle_energy_favorite(
@@ -1039,14 +1412,25 @@ async def _async_build_energy(
 
     circle_ids = list(cfg.get("circles") or [])[:MAX_ENERGY_CIRCLES]
     stat_ids_cfg = list(cfg.get("stats") or [])[:MAX_ENERGY_STATS]
+    ring_eids = [
+        (r.get("entity_id") if isinstance(r, dict) else r)
+        for r in (cfg.get("rings") or [])[:MAX_SECONDARY_RINGS]
+        if (isinstance(r, dict) and r.get("entity_id")) or isinstance(r, str)
+    ]
+    bar_eids = [
+        (b.get("entity_id") if isinstance(b, dict) else b)
+        for b in (cfg.get("bars") or [])[:MAX_ENERGY_BARS]
+        if (isinstance(b, dict) and b.get("entity_id")) or isinstance(b, str)
+    ]
     raw_devices = list(cfg.get("devices") or [])
     device_ids = _discover_all_energy_devices(hass, entities, ha_sources, raw_devices)
 
     today_needed = {
         eid
-        for eid in (circle_ids + stat_ids_cfg)
-        if _is_cumulative_sensor(hass, eid)
+        for eid in (circle_ids + stat_ids_cfg + ring_eids + bar_eids)
+        if isinstance(eid, str) and _is_cumulative_sensor(hass, eid)
     }
+    today_needed.update(grid_from_ids + grid_to_ids + gas_ids + water_ids + cost_ids + comp_ids)
     period_needed = set(
         grid_from_ids + grid_to_ids + solar_ids + gas_ids + water_ids + cost_ids + comp_ids
     )
@@ -1226,6 +1610,34 @@ async def _async_build_energy(
                 }
             )
 
+    today_grid_kwh = _sum_change(today_stats, grid_from_ids)
+    today_return_kwh = _sum_change(today_stats, grid_to_ids)
+    if grid_to_ids and today_return_kwh is None and today_stats:
+        today_return_kwh = 0.0
+    today_gas_m3 = _sum_change(today_stats, gas_ids)
+    today_water_m3 = _sum_change(today_stats, water_ids)
+    today_cost_pos = _sum_change(today_stats, cost_ids, allow_negative=True)
+    today_comp_val = _sum_change(today_stats, comp_ids, allow_negative=True) if comp_ids else None
+    today_cost_eur = round(today_cost_pos - (today_comp_val or 0.0), 2) if today_cost_pos is not None else None
+
+    hero, solar_ring, rings, bars = _build_ambient_energy_gauges(
+        hass,
+        entities,
+        cfg,
+        today_stats,
+        grid_power_id,
+        solar_power_id,
+        grid_w,
+        solar_w,
+        home_w,
+        today_grid_kwh,
+        today_return_kwh,
+        today_gas_m3,
+        today_water_m3,
+        today_cost_eur,
+        ha_sources=ha_sources,
+    )
+
     flow = {
         "period": period,
         "grid_w": round(grid_w, 1) if grid_w is not None else None,
@@ -1244,6 +1656,10 @@ async def _async_build_energy(
     }
     return {
         "layout": layout,
+        "hero": hero,
+        "solar_ring": solar_ring,
+        "rings": rings,
+        "bars": bars,
         "circles": circles,
         "stats": stats,
         "devices": devices,
@@ -1288,8 +1704,34 @@ def _build_energy_sync(hass: Any, entities: Any, profile: dict[str, Any]) -> dic
     else:
         home_w = None
 
+    today_grid_kwh = _float_state(hass, cfg.get("grid_today"))
+    today_return_kwh = _float_state(hass, cfg.get("return_today"))
+    today_gas_m3 = _float_state(hass, cfg.get("gas_today"))
+    today_water_m3 = _float_state(hass, cfg.get("water_today"))
+    today_cost_eur = _float_state(hass, cfg.get("cost_today"))
+    hero, solar_ring, rings, bars = _build_ambient_energy_gauges(
+        hass,
+        entities,
+        cfg,
+        {},
+        cfg.get("grid_power"),
+        cfg.get("solar_power"),
+        grid_w,
+        solar_w,
+        home_w,
+        today_grid_kwh,
+        today_return_kwh,
+        today_gas_m3,
+        today_water_m3,
+        today_cost_eur,
+    )
+
     return {
         "layout": layout,
+        "hero": hero,
+        "solar_ring": solar_ring,
+        "rings": rings,
+        "bars": bars,
         "circles": circles,
         "stats": stats,
         "devices": devices,
@@ -1298,16 +1740,16 @@ def _build_energy_sync(hass: Any, entities: Any, profile: dict[str, Any]) -> dic
             "grid_w": round(grid_w, 1) if grid_w is not None else None,
             "solar_w": round(solar_w, 1) if solar_w is not None else None,
             "home_w": home_w,
-            "grid_kwh": _float_state(hass, cfg.get("grid_today")),
-            "return_kwh": _float_state(hass, cfg.get("return_today")),
+            "grid_kwh": today_grid_kwh,
+            "return_kwh": today_return_kwh,
             "solar_kwh": _float_state(hass, cfg.get("solar_today")),
             "solar_to_home_kwh": None,
             "solar_to_grid_kwh": None,
             "home_kwh": None,
             "low_carbon_kwh": None,
-            "gas_m3": _float_state(hass, cfg.get("gas_today")),
-            "water_m3": _float_state(hass, cfg.get("water_today")),
-            "cost_eur": _float_state(hass, cfg.get("cost_today")),
+            "gas_m3": today_gas_m3,
+            "water_m3": today_water_m3,
+            "cost_eur": today_cost_eur,
         },
     }
 
@@ -1414,6 +1856,7 @@ def _project_room(
     result: dict[str, Any] = {
         "name": profile["name"],
         "area": area.name if area else profile["area"],
+        "display": normalize_display_settings(profile.get("display")),
         "media_player": media_obj,
         "media": build_media_summary(hass, entities, profile, art_urls=art_urls),
         "widgets": [],

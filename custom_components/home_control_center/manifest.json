@@ -1,9 +1,9 @@
 {
   "domain": "home_control_center",
   "name": "Home Control Center",
-  "version": "0.0.9",
+  "version": "0.1.0",
   "config_flow": true,
-  "dependencies": ["http"],
+  "dependencies": ["http", "frontend", "panel_custom"],
   "after_dependencies": ["recorder", "energy", "media_source"],
   "requirements": [],
   "codeowners": ["@rhmhendriks"],

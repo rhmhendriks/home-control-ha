@@ -66,6 +66,11 @@ def _load_api_module():
     api_mod = importlib.util.module_from_spec(api_spec)
     sys.modules["hcc_test_pkg.api"] = api_mod
     api_spec.loader.exec_module(api_mod)
+
+    admin_spec = importlib.util.spec_from_file_location("hcc_test_pkg.admin", comp_dir / "admin.py")
+    admin_mod = importlib.util.module_from_spec(admin_spec)
+    sys.modules["hcc_test_pkg.admin"] = admin_mod
+    admin_spec.loader.exec_module(admin_mod)
     return api_mod
 
 
@@ -693,6 +698,108 @@ class DashboardAndActionTests(unittest.TestCase):
                 )
             ],
         )
+
+    def test_homewizard_hero_export_solar_rings_and_admin_config(self) -> None:
+        """Verify hero export color switch, optional solar ring, 5 rings with goals, and admin sanitization."""
+        admin_mod = sys.modules["hcc_test_pkg.admin"]
+        self.hass.entity_registry.entities["sensor.p1_net"] = FakeEntityEntry("sensor.p1_net")
+        self.hass.entity_registry.entities["sensor.solar_inv"] = FakeEntityEntry("sensor.solar_inv")
+        self.hass.entity_registry.entities["sensor.water_l"] = FakeEntityEntry("sensor.water_l")
+        self.hass.entity_registry.entities["sensor.gas_m3"] = FakeEntityEntry("sensor.gas_m3")
+        self.hass.entity_registry.entities["sensor.cost_eur"] = FakeEntityEntry("sensor.cost_eur")
+
+        # Exporting -1250 W on grid, generating 2.1 kW on inverter
+        self.hass.states.entities["sensor.p1_net"] = FakeState(
+            "sensor.p1_net", "-1250", "P1 Net", {"unit_of_measurement": "W"}
+        )
+        self.hass.states.entities["sensor.solar_inv"] = FakeState(
+            "sensor.solar_inv", "2.1", "Omvormer", {"unit_of_measurement": "kW"}
+        )
+        self.hass.states.entities["sensor.water_l"] = FakeState(
+            "sensor.water_l", "315", "Watermeter", {"unit_of_measurement": "L"}
+        )
+        self.hass.states.entities["sensor.gas_m3"] = FakeState(
+            "sensor.gas_m3", "8.4", "Gasmeter", {"unit_of_measurement": "m³"}
+        )
+        self.hass.states.entities["sensor.cost_eur"] = FakeState(
+            "sensor.cost_eur", "12.67", "Kosten", {"unit_of_measurement": "€"}
+        )
+
+        # Validate admin save preserves token_hash and normalizes all fields
+        existing = {**self.profile, "token_hash": "super-secret-hash"}
+        saved, err = admin_mod.validate_admin_profile_payload(
+            self.hass,
+            {
+                "name": "Woonkamer paneel",
+                "area": "living",
+                "media_player": "media_player.nest",
+                "widgets": ["sensor.temp"],
+                "display": {"rotation": 90, "brightness": 85, "idle_timeout_s": 120},
+                "energy": {
+                    "layout": "hero_center",
+                    "hero": {
+                        "entity_id": "sensor.p1_net",
+                        "goal": 5000,
+                        "import_color": "#a855f7",
+                        "export_color": "#22c55e",
+                    },
+                    "solar": {
+                        "enabled": True,
+                        "entity_id": "sensor.solar_inv",
+                        "goal": 3000,
+                        "color": "#f59e0b",
+                    },
+                    "rings": [
+                        {"entity_id": "sensor.water_l", "label": "Water", "goal": 500, "color": "#38bdf8"},
+                        {"entity_id": "sensor.gas_m3", "label": "Gas", "goal": 10, "color": "#f43f5e"},
+                    ],
+                    "bars": [
+                        {"entity_id": "sensor.cost_eur", "label": "Kosten", "goal": 20, "color": "#e2e8f0"},
+                    ],
+                },
+            },
+            existing=existing,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(saved["token_hash"], "super-secret-hash")
+        self.assertEqual(saved["display"], {"rotation": 90, "brightness": 85, "idle_timeout_s": 120})
+
+        dash = api.build_dashboard(self.hass, saved)
+        self.assertEqual(dash["display"], {"rotation": 90, "brightness": 85, "idle_timeout_s": 120})
+        energy = dash["energy"]
+        self.assertEqual(energy["layout"], "hero_center")
+        # Hero turns green on export (-1250 W / 5000 W = 25%)
+        self.assertTrue(energy["hero"]["exporting"])
+        self.assertEqual(energy["hero"]["state"], "1250")
+        self.assertEqual(energy["hero"]["color"], "#22C55E")
+        self.assertEqual(energy["hero"]["progress"], 25)
+        # Solar kW auto-converted to W (2.1 kW = 2100 W / 3000 W = 70%)
+        self.assertTrue(energy["solar_ring"]["enabled"])
+        self.assertEqual(energy["solar_ring"]["state"], "2100")
+        self.assertEqual(energy["solar_ring"]["unit"], "W")
+        self.assertEqual(energy["solar_ring"]["progress"], 70)
+        # Secondary rings & bars compute progress vs goals
+        self.assertEqual(len(energy["rings"]), 2)
+        self.assertEqual(energy["rings"][0]["progress"], 63)  # 315 / 500
+        self.assertEqual(energy["rings"][1]["progress"], 84)  # 8.4 / 10
+        self.assertEqual(len(energy["bars"]), 1)
+        self.assertEqual(energy["bars"][0]["progress"], 63)
+
+        # Display-originated settings sync validation
+        synced = api.update_display_settings(saved, {"rotation": 270, "brightness": 60})
+        self.assertEqual(synced["display"], {"rotation": 270, "brightness": 60, "idle_timeout_s": 120})
+        self.assertIsNone(api.update_display_settings(saved, {"rotation": 45}))
+
+        # Admin config payload must never leak token_hash
+        class _FakeBridge:
+            profiles = {"p1": saved}
+            last_seen = {}
+            stat_cache = {}
+
+        cfg = asyncio.run(admin_mod.async_build_admin_config(self.hass, _FakeBridge()))
+        self.assertEqual(len(cfg["profiles"]), 1)
+        self.assertTrue(cfg["profiles"][0]["paired"])
+        self.assertNotIn("token_hash", cfg["profiles"][0])
 
 
 if __name__ == "__main__":
