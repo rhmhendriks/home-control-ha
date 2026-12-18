@@ -1079,7 +1079,7 @@ def _build_ambient_energy_gauges(
                 continue
             if not isinstance(eid, str) or not eid:
                 continue
-            obj = _serialize_entity(hass, entities, eid)
+            obj = _serialize_entity(hass, entities, eid, allow_hidden=True)
             if not obj:
                 continue
             obj = _apply_cumulative_delta(obj, hass, today_stats, "day")
@@ -1569,10 +1569,11 @@ def _serialize_entity(
     entity_id: str,
     include_media: bool = False,
     include_light: bool = False,
+    allow_hidden: bool = False,
 ) -> dict[str, Any] | None:
     """Serialize one entity into a compact, bounded representation."""
     entry = entities.async_get(entity_id)
-    if entry and (entry.disabled_by or entry.hidden_by):
+    if entry and (entry.disabled_by or (entry.hidden_by and not allow_hidden)):
         return None
     state = hass.states.get(entity_id)
     if not entry and not state:
