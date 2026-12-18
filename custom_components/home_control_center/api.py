@@ -91,6 +91,7 @@ class Bridge:
         self.entry = entry
         self.pairing = Pairing()
         self.stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] = {}
+        self.calendar_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
         self.radio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.art_urls: dict[str, str] = {}
         self.art_cache: dict[str, tuple[float, bytes]] = {}
@@ -126,6 +127,7 @@ class Bridge:
     def register(self) -> None:
         """Register HTTP views once on the Home Assistant HTTP server."""
         from .admin import AdminConfigView, AdminProfileActionView, AdminProfileView  # noqa: PLC0415
+        from .features import AssistView, CamerasView, CameraSnapView, SecurityView  # noqa: PLC0415
         from .ota import AdminOtaUploadView, AdminOtaView, OtaBinaryView  # noqa: PLC0415
 
         for view_cls in (
@@ -134,6 +136,10 @@ class Bridge:
             DashboardView,
             RoomsListView,
             RoomDetailView,
+            SecurityView,
+            CamerasView,
+            CameraSnapView,
+            AssistView,
             MediaCatalogView,
             MediaArtView,
             ActionView,
@@ -248,6 +254,7 @@ class DashboardView(BaseView):
             period=period,
             stat_cache=bridge.stat_cache,
             art_urls=bridge.art_urls,
+            calendar_cache=bridge.calendar_cache,
         )
 
         # Evaluate optional automatic OTA (only for dual-OTA displays >= v0.2.0) and attach pending OTA directive.
@@ -535,6 +542,20 @@ class ActionView(BaseView):
                 art_urls=bridge.art_urls,
             )
             return json_no_store(payload)
+
+        from .features import ALARM_ACTIONS, build_security_status, validate_alarm_action  # noqa: PLC0415
+
+        if action in ALARM_ACTIONS:
+            alarm_call = validate_alarm_action(self.hass, profile, entity_id, action, data.get("code"))
+            if not alarm_call:
+                return json_no_store({"error": "forbidden"}, 403)
+            domain, service, service_data = alarm_call
+            try:
+                await self.hass.services.async_call(domain, service, service_data, blocking=True)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Failed executing %s.%s for %s", domain, service, entity_id)
+                return json_no_store({"error": "service_failed"}, 502)
+            return json_no_store(build_security_status(self.hass, profile))
 
         target_area = data.get("area_id") if isinstance(data.get("area_id"), str) and data.get("area_id") else None
         service_call = validate_scoped_action(
@@ -2051,8 +2072,15 @@ async def async_build_dashboard(
     stat_cache: dict[tuple[Any, ...], tuple[float, dict[str, list[dict[str, Any]]]]] | None = None,
     now_local: datetime | None = None,
     art_urls: dict[str, str] | None = None,
+    calendar_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
-    """Project room entities plus HA Recorder-backed energy distribution and circles."""
+    """Project room entities plus HA Recorder-backed energy, ambient clock/weather/agenda, security, and assist."""
+    from .features import (  # noqa: PLC0415
+        async_build_ambient_context,
+        build_assist_config,
+        build_security_status,
+    )
+
     entities, result = _project_room(hass, profile, art_urls=art_urls)
     result["energy"] = await _async_build_energy(
         hass,
@@ -2062,6 +2090,12 @@ async def async_build_dashboard(
         stat_cache=stat_cache,
         now_local=now_local,
     )
+    result["ambient"] = await async_build_ambient_context(
+        hass, profile, calendar_cache=calendar_cache, now_local=now_local
+    )
+    sec = build_security_status(hass, profile)
+    result["security"] = {"panel": sec["panel"], "open_count": sec["open_count"]}
+    result["assist"] = build_assist_config(hass, profile)
     return result
 
 
@@ -2295,6 +2329,23 @@ def build_room_detail(
 
 def build_dashboard(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
     """Synchronous dashboard projection helper (without recorder statistics)."""
+    from .features import (  # noqa: PLC0415
+        build_assist_config,
+        build_security_status,
+        build_weather_summary,
+        format_dutch_clock,
+    )
+
     entities, result = _project_room(hass, profile)
     result["energy"] = _build_energy_sync(hass, entities, profile)
+    clk = format_dutch_clock()
+    result["ambient"] = {
+        "time": clk["time"],
+        "date": clk["date"],
+        "weather": build_weather_summary(hass, profile),
+        "agenda": [],
+    }
+    sec = build_security_status(hass, profile)
+    result["security"] = {"panel": sec["panel"], "open_count": sec["open_count"]}
+    result["assist"] = build_assist_config(hass, profile)
     return result

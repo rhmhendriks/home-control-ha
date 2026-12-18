@@ -297,6 +297,10 @@ class HomeControlCenterPanel extends HTMLElement {
         favorites: [],
       },
       energy_live: null,
+      ambient: { weather_entity: "", calendars: [], max_events: 3, lookahead_hours: 12 },
+      security: { alarm_entity: "" },
+      cameras: [],
+      assist: { tts_player: "", quick_prompts: [] },
       radio_favorites: [],
     };
     this._dirty = true;
@@ -341,6 +345,10 @@ class HomeControlCenterPanel extends HTMLElement {
         widgets: this._draft.widgets || [],
         display: this._draft.display,
         energy: this._draft.energy,
+        ambient: this._draft.ambient,
+        security: this._draft.security,
+        cameras: this._draft.cameras,
+        assist: this._draft.assist,
       };
       const res = await this._hass.callApi("POST", "home_control_center/admin/profile", payload);
       this._dirty = false;
@@ -1153,16 +1161,19 @@ class HomeControlCenterPanel extends HTMLElement {
 
             <div class="tabs">
               <button class="tab ${this._tab === "energy" ? "active" : ""}" data-tab="energy">⚡ Rustscherm &amp; Energie</button>
-              <button class="tab ${this._tab === "general" ? "active" : ""}" data-tab="general">🖥 Algemeen &amp; Scherminstellingen</button>
+              <button class="tab ${this._tab === "general" ? "active" : ""}" data-tab="general">🖥 Algemeen &amp; Scherm</button>
+              <button class="tab ${this._tab === "modules" ? "active" : ""}" data-tab="modules">🧩 Weer, Agenda, Alarm, Camera &amp; Assist</button>
               <button class="tab ${this._tab === "ota" ? "active" : ""}" data-tab="ota">⬆️ Firmware &amp; OTA</button>
             </div>
 
             ${
               this._tab === "energy"
                 ? this._renderEnergyTab(d, haDefaults)
-                : this._tab === "ota"
-                  ? this._renderOtaTab(profiles)
-                  : this._renderGeneralTab(d, areas, mediaPlayers, widgetEntities)
+                : this._tab === "modules"
+                  ? this._renderModulesTab(d, mediaPlayers)
+                  : this._tab === "ota"
+                    ? this._renderOtaTab(profiles)
+                    : this._renderGeneralTab(d, areas, mediaPlayers, widgetEntities)
             }
           `
           }
@@ -1869,6 +1880,60 @@ class HomeControlCenterPanel extends HTMLElement {
       this._markDirty();
     });
 
+    // Modules tab bindings (Weather, Calendar, Security, Cameras, Assist)
+    on("#in-weather", "change", (e) => {
+      this._draft.ambient = this._draft.ambient || { weather_entity: "", calendars: [], max_events: 3, lookahead_hours: 12 };
+      this._draft.ambient.weather_entity = e.target.value;
+      this._markDirty(false);
+    });
+    on("#in-cal-max", "change", (e) => {
+      this._draft.ambient = this._draft.ambient || { weather_entity: "", calendars: [], max_events: 3, lookahead_hours: 12 };
+      this._draft.ambient.max_events = Math.max(1, Math.min(5, Number(e.target.value) || 3));
+      this._markDirty(false);
+    });
+    on("#in-cal-hours", "change", (e) => {
+      this._draft.ambient = this._draft.ambient || { weather_entity: "", calendars: [], max_events: 3, lookahead_hours: 12 };
+      this._draft.ambient.lookahead_hours = Math.max(2, Math.min(72, Number(e.target.value) || 12));
+      this._markDirty(false);
+    });
+    onAll("[data-toggle-cal]", "click", (_, el) => {
+      const cid = el.getAttribute("data-toggle-cal");
+      this._draft.ambient = this._draft.ambient || { weather_entity: "", calendars: [], max_events: 3, lookahead_hours: 12 };
+      const list = [...(this._draft.ambient.calendars || [])];
+      this._draft.ambient.calendars = list.includes(cid) ? list.filter((x) => x !== cid) : [...list, cid].slice(0, 8);
+      this._markDirty();
+    });
+    on("#in-alarm", "change", (e) => {
+      this._draft.security = { alarm_entity: e.target.value };
+      this._markDirty(false);
+    });
+    onAll("[data-toggle-cam]", "click", (_, el) => {
+      const cid = el.getAttribute("data-toggle-cam");
+      const list = [...(this._draft.cameras || [])];
+      this._draft.cameras = list.includes(cid) ? list.filter((x) => x !== cid) : [...list, cid].slice(0, 8);
+      this._markDirty();
+    });
+    on("#in-assist-tts", "change", (e) => {
+      this._draft.assist = this._draft.assist || { tts_player: "", quick_prompts: [] };
+      this._draft.assist.tts_player = e.target.value;
+      this._markDirty(false);
+    });
+    on("#btn-add-prompt", "click", () => {
+      const inp = this.shadowRoot.querySelector("#in-new-prompt");
+      const val = (inp?.value || "").trim().slice(0, 80);
+      if (!val) return;
+      this._draft.assist = this._draft.assist || { tts_player: "", quick_prompts: [] };
+      if ((this._draft.assist.quick_prompts || []).length < 6) {
+        this._draft.assist.quick_prompts = [...(this._draft.assist.quick_prompts || []), val];
+        this._markDirty();
+      }
+    });
+    onAll("[data-del-prompt]", "click", (_, el) => {
+      const idx = Number(el.getAttribute("data-del-prompt"));
+      this._draft.assist.quick_prompts = (this._draft.assist?.quick_prompts || []).filter((_, i) => i !== idx);
+      this._markDirty();
+    });
+
     // OTA tab bindings
     on("#btn-ota-check", "click", () => this._loadOta(true));
     on("#btn-ota-save", "click", () => {
@@ -1892,6 +1957,129 @@ class HomeControlCenterPanel extends HTMLElement {
       const pid = el.getAttribute("data-ota-file");
       if (file && pid) this._uploadOtaBinary(pid, file);
     });
+  }
+
+  _renderModulesTab(d, mediaPlayers) {
+    const weathers = this._config?.weathers || [];
+    const calendars = this._config?.calendars || [];
+    const alarms = this._config?.alarms || [];
+    const cameras = this._config?.cameras || [];
+    const amb = d.ambient || { weather_entity: "", calendars: [], max_events: 3, lookahead_hours: 12 };
+    const sec = d.security || { alarm_entity: "" };
+    const selCals = new Set(amb.calendars || []);
+    const selCams = new Set(d.cameras || []);
+    const assist = d.assist || { tts_player: "", quick_prompts: [] };
+
+    return `
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">🌦 Buitenweer &amp; Agenda (Rustscherm)</h3>
+              <div class="card-sub">Laat leeg om automatisch de eerste weer- en agenda-entiteiten uit Home Assistant te gebruiken.</div>
+            </div>
+          </div>
+          <div class="field">
+            <label>Weer-entiteit</label>
+            <select id="in-weather">
+              <option value="">Automatisch (eerste weather.*)</option>
+              ${weathers.map((w) => `<option value="${esc(w.id)}" ${w.id === amb.weather_entity ? "selected" : ""}>${esc(w.name)} (${esc(w.id)})</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label>Agenda's (leeg = alle agenda's in HA)</label>
+            <div class="chip-list">
+              ${
+                calendars.length > 0
+                  ? calendars
+                      .map((c) => {
+                        const on = selCals.has(c.id);
+                        return `<button class="chip ${on ? "fav" : ""}" data-toggle-cal="${esc(c.id)}">${on ? "✓" : "+"} ${esc(c.name)}</button>`;
+                      })
+                      .join("")
+                  : `<span style="font-size:12px;opacity:0.65;">Geen calendar.* entiteiten gevonden in HA.</span>`
+              }
+            </div>
+          </div>
+          <div class="row">
+            <div class="field grow">
+              <label>Max afspraken (1–5)</label>
+              <input type="number" id="in-cal-max" min="1" max="5" value="${esc(amb.max_events ?? 3)}"/>
+            </div>
+            <div class="field grow">
+              <label>Vooruitkijken (uren)</label>
+              <input type="number" id="in-cal-hours" min="2" max="72" value="${esc(amb.lookahead_hours ?? 12)}"/>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">🛡 Beveiliging (Alarm) &amp; 📷 Camera's</h3>
+              <div class="card-sub">Kies je alarmpaneel en welke camera's op de Camera-pagina zichtbaar zijn.</div>
+            </div>
+          </div>
+          <div class="field">
+            <label>Alarmpaneel</label>
+            <select id="in-alarm">
+              <option value="">Automatisch (eerste alarm_control_panel.*)</option>
+              ${alarms.map((a) => `<option value="${esc(a.id)}" ${a.id === sec.alarm_entity ? "selected" : ""}>${esc(a.name)} (${esc(a.id)})</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label>Camera's (leeg = automatisch alle camera's, max 8)</label>
+            <div class="chip-list">
+              ${
+                cameras.length > 0
+                  ? cameras
+                      .map((c) => {
+                        const on = selCams.has(c.id);
+                        return `<button class="chip ${on ? "fav" : ""}" data-toggle-cam="${esc(c.id)}">${on ? "✓" : "+"} ${esc(c.name)}</button>`;
+                      })
+                      .join("")
+                  : `<span style="font-size:12px;opacity:0.65;">Geen camera.* entiteiten gevonden in HA.</span>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">🎙 Assist (Spraak &amp; Snelle opdrachten)</h3>
+            <div class="card-sub">Koppel een optionele speaker voor gesproken antwoorden en stel tot 6 snelle Assist-knoppen in.</div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Antwoord-speaker (TTS)</label>
+          <select id="in-assist-tts">
+            <option value="">Standaard mediaspeler van dit scherm</option>
+            ${mediaPlayers.map((m) => `<option value="${esc(m.id)}" ${m.id === assist.tts_player ? "selected" : ""}>${esc(m.name)} (${esc(m.id)})</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>Snelle Assist-opdrachten (${(assist.quick_prompts || []).length}/6)</label>
+          <div class="chip-list" style="margin-bottom:10px;">
+            ${(assist.quick_prompts || [])
+              .map(
+                (p, idx) =>
+                  `<span class="chip">${esc(p)} <button class="btn btn-sm" style="padding:1px 6px;" data-del-prompt="${idx}">×</button></span>`
+              )
+              .join("") || `<span style="font-size:12px;opacity:0.65;">Leeg = standaard opdrachten ("Zet alle lampen uit", "Hoe warm is het buiten?", "Agenda vandaag").</span>`}
+          </div>
+          ${
+            (assist.quick_prompts || []).length < 6
+              ? `<div class="row">
+                  <input type="text" id="in-new-prompt" class="grow" placeholder="Bijv. Zet alle lampen beneden uit" maxlength="80"/>
+                  <button class="btn btn-sm btn-primary" id="btn-add-prompt">+ Toevoegen</button>
+                </div>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
   }
 
   _renderOtaTab(profiles) {

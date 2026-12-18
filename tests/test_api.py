@@ -76,6 +76,11 @@ def _load_api_module():
     ota_mod = importlib.util.module_from_spec(ota_spec)
     sys.modules["hcc_test_pkg.ota"] = ota_mod
     ota_spec.loader.exec_module(ota_mod)
+
+    feat_spec = importlib.util.spec_from_file_location("hcc_test_pkg.features", comp_dir / "features.py")
+    feat_mod = importlib.util.module_from_spec(feat_spec)
+    sys.modules["hcc_test_pkg.features"] = feat_mod
+    feat_spec.loader.exec_module(feat_mod)
     return api_mod
 
 
@@ -911,6 +916,78 @@ class DashboardAndActionTests(unittest.TestCase):
             )
         finally:
             sys.modules.pop("homeassistant.helpers.floor_registry", None)
+
+    def test_bundled_features_ambient_security_cameras_and_assist(self) -> None:
+        """Verify Weather/Clock/Agenda, Security/Alarm PIN actions, Cameras, and Assist conversation proxy."""
+        feat = sys.modules["hcc_test_pkg.features"]
+
+        # Clock & Dutch date
+        clk = feat.format_dutch_clock(datetime(2026, 12, 18, 15, 45, tzinfo=timezone.utc))
+        self.assertEqual(clk["time"], "15:45")
+        self.assertEqual(clk["date"], "vrijdag 18 december")
+
+        # Weather auto-discovery + Dutch translation
+        self.hass.entity_registry.entities["weather.home"] = FakeEntityEntry("weather.home")
+        self.hass.states.entities["weather.home"] = FakeState(
+            "weather.home", "partlycloudy", "Thuis", {"temperature": 8.4, "temperature_unit": "°C", "humidity": 76}
+        )
+        w = feat.build_weather_summary(self.hass, self.profile)
+        self.assertEqual(w["condition_nl"], "Half bewolkt")
+        self.assertEqual(w["temp"], 8.4)
+
+        # Agenda selection reserves a slot for earliest upcoming timed event
+        picked = feat.select_ambient_agenda(
+            [
+                {"summary": "Hele dag 1", "all_day": True, "start": ""},
+                {"summary": "Hele dag 2", "all_day": True, "start": ""},
+                {"summary": "Hele dag 3", "all_day": True, "start": ""},
+                {"summary": "Tandarts", "all_day": False, "start": "16:30"},
+            ],
+            max_events=3,
+        )
+        self.assertEqual([e["summary"] for e in picked], ["Hele dag 1", "Hele dag 2", "Tandarts"])
+
+        # Security panel + open door sensor + allowlisted alarm action with PIN
+        self.hass.entity_registry.entities["alarm_control_panel.home"] = FakeEntityEntry("alarm_control_panel.home")
+        self.hass.states.entities["alarm_control_panel.home"] = FakeState(
+            "alarm_control_panel.home",
+            "disarmed",
+            "Huisalarm",
+            {"supported_features": 7, "code_format": "number", "code_arm_required": True},
+        )
+        self.hass.states.entities["binary_sensor.deur"] = FakeState(
+            "binary_sensor.deur", "on", "Voordeur", {"device_class": "door"}
+        )
+        sec = feat.build_security_status(self.hass, self.profile)
+        self.assertEqual(sec["panel"]["state"], "disarmed")
+        self.assertEqual(sec["panel"]["modes"], ["armed_home", "armed_away", "armed_night"])
+        self.assertEqual(sec["open_count"], 1)
+        self.assertEqual(
+            feat.validate_alarm_action(self.hass, self.profile, "alarm_control_panel.home", "alarm_arm_night", "1234"),
+            ("alarm_control_panel", "alarm_arm_night", {"entity_id": "alarm_control_panel.home", "code": "1234"}),
+        )
+        self.assertIsNone(
+            feat.validate_alarm_action(self.hass, self.profile, "alarm_control_panel.other", "alarm_disarm", "1234")
+        )
+
+        # Cameras auto-discovery
+        self.hass.entity_registry.entities["camera.voordeur"] = FakeEntityEntry("camera.voordeur")
+        self.hass.states.entities["camera.voordeur"] = FakeState("camera.voordeur", "idle", "Voordeur")
+        cams = feat.build_cameras_list(self.hass, self.profile)
+        self.assertEqual([c["id"] for c in cams], ["camera.voordeur"])
+
+        # Assist conversation.process proxy
+        class _FakeAssistServices:
+            def has_service(self, domain, service):
+                return (domain, service) == ("conversation", "process")
+
+            async def async_call(self, domain, service, data, blocking=False, return_response=False):
+                return {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Alle lampen zijn uit."}}}}
+
+        self.hass.services = _FakeAssistServices()
+        res = asyncio.run(feat.async_run_assist(self.hass, self.profile, "Zet alle lampen uit"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reply"], "Alle lampen zijn uit.")
 
 
 if __name__ == "__main__":

@@ -212,6 +212,64 @@ def validate_admin_profile_payload(
         "solar_power": solar_eid if solar_cfg["enabled"] else old_energy.get("solar_power"),
     }
 
+    # Optional Ambient (Weather & Calendar), Security (Alarm), Cameras, and Assist settings.
+    raw_amb = payload.get("ambient") if isinstance(payload.get("ambient"), dict) else old.get("ambient") or {}
+    weather_eid = str(raw_amb.get("weather_entity") or "").strip() or None
+    if weather_eid and (not weather_eid.startswith("weather.") or len(weather_eid) > 128):
+        weather_eid = None
+    cals: list[str] = []
+    if isinstance(raw_amb.get("calendars"), list):
+        for c in raw_amb["calendars"]:
+            if isinstance(c, str) and c.startswith("calendar.") and len(c) <= 128 and c not in cals:
+                cals.append(c)
+            if len(cals) >= 8:
+                break
+    try:
+        max_ev = max(1, min(5, int(raw_amb.get("max_events", 3))))
+    except (TypeError, ValueError):
+        max_ev = 3
+    try:
+        look_h = max(2, min(72, int(raw_amb.get("lookahead_hours", 12))))
+    except (TypeError, ValueError):
+        look_h = 12
+    ambient_saved = {
+        "weather_entity": weather_eid,
+        "calendars": cals,
+        "max_events": max_ev,
+        "lookahead_hours": look_h,
+    }
+
+    raw_sec = payload.get("security") if isinstance(payload.get("security"), dict) else old.get("security") or {}
+    alarm_eid = str(raw_sec.get("alarm_entity") or "").strip() or None
+    if alarm_eid and (not alarm_eid.startswith("alarm_control_panel.") or len(alarm_eid) > 128):
+        alarm_eid = None
+    security_saved = {"alarm_entity": alarm_eid}
+
+    raw_cams = payload.get("cameras") if isinstance(payload.get("cameras"), list) else old.get("cameras") or []
+    cameras_saved: list[str] = []
+    for cm in raw_cams:
+        if isinstance(cm, str) and cm.startswith("camera.") and len(cm) <= 128 and cm not in cameras_saved:
+            cameras_saved.append(cm)
+        if len(cameras_saved) >= 8:
+            break
+
+    raw_assist = payload.get("assist") if isinstance(payload.get("assist"), dict) else old.get("assist") or {}
+    tts_mp = str(raw_assist.get("tts_player") or "").strip() or None
+    if tts_mp and (not tts_mp.startswith("media_player.") or len(tts_mp) > 128):
+        tts_mp = None
+    prompts: list[str] = []
+    if isinstance(raw_assist.get("quick_prompts"), list):
+        for pr in raw_assist["quick_prompts"]:
+            s = str(pr or "").strip()[:80]
+            if s and s not in prompts:
+                prompts.append(s)
+            if len(prompts) >= 6:
+                break
+    assist_saved = {
+        "tts_player": tts_mp,
+        "quick_prompts": prompts,
+    }
+
     saved = {
         **old,
         "name": name,
@@ -220,6 +278,10 @@ def validate_admin_profile_payload(
         "widgets": widgets,
         "display": display,
         "energy": energy_saved,
+        "ambient": ambient_saved,
+        "security": security_saved,
+        "cameras": cameras_saved,
+        "assist": assist_saved,
     }
     return saved, None
 
@@ -244,6 +306,10 @@ def _collect_entity_catalog(hass: Any) -> dict[str, list[dict[str, Any]]]:
     media_players: list[dict[str, Any]] = []
     sensors: list[dict[str, Any]] = []
     widget_entities: list[dict[str, Any]] = []
+    weathers: list[dict[str, Any]] = []
+    calendars: list[dict[str, Any]] = []
+    alarms: list[dict[str, Any]] = []
+    cameras: list[dict[str, Any]] = []
 
     all_states = (
         list(hass.states.async_all())
@@ -267,6 +333,14 @@ def _collect_entity_catalog(hass: Any) -> dict[str, list[dict[str, Any]]]:
 
         if domain == "media_player":
             media_players.append({"id": eid, "name": name, "state": state_val})
+        elif domain == "weather":
+            weathers.append({"id": eid, "name": name, "state": state_val})
+        elif domain == "calendar":
+            calendars.append({"id": eid, "name": name, "state": state_val})
+        elif domain == "alarm_control_panel":
+            alarms.append({"id": eid, "name": name, "state": state_val})
+        elif domain == "camera":
+            cameras.append({"id": eid, "name": name, "state": state_val})
         elif domain in ("sensor", "number", "input_number", "counter"):
             sensors.append(
                 {
@@ -284,11 +358,19 @@ def _collect_entity_catalog(hass: Any) -> dict[str, list[dict[str, Any]]]:
     media_players.sort(key=lambda item: item["name"].lower())
     sensors.sort(key=lambda item: item["name"].lower())
     widget_entities.sort(key=lambda item: item["name"].lower())
+    weathers.sort(key=lambda item: item["name"].lower())
+    calendars.sort(key=lambda item: item["name"].lower())
+    alarms.sort(key=lambda item: item["name"].lower())
+    cameras.sort(key=lambda item: item["name"].lower())
     return {
         "areas": areas,
         "media_players": media_players,
         "sensors": sensors,
         "widget_entities": widget_entities,
+        "weathers": weathers,
+        "calendars": calendars,
+        "alarms": alarms,
+        "cameras": cameras,
     }
 
 
@@ -387,6 +469,20 @@ async def async_build_admin_config(hass: Any, bridge: Any) -> dict[str, Any]:
                     "bars": energy_live["bars"],
                     "devices": energy_live["devices"],
                 },
+                "ambient": {
+                    "weather_entity": (prof.get("ambient") or {}).get("weather_entity") or "",
+                    "calendars": list((prof.get("ambient") or {}).get("calendars") or []),
+                    "max_events": int((prof.get("ambient") or {}).get("max_events", 3)),
+                    "lookahead_hours": int((prof.get("ambient") or {}).get("lookahead_hours", 12)),
+                },
+                "security": {
+                    "alarm_entity": (prof.get("security") or {}).get("alarm_entity") or "",
+                },
+                "cameras": list(prof.get("cameras") or []),
+                "assist": {
+                    "tts_player": (prof.get("assist") or {}).get("tts_player") or "",
+                    "quick_prompts": list((prof.get("assist") or {}).get("quick_prompts") or []),
+                },
                 "radio_favorites": radio_favs,
             }
         )
@@ -398,6 +494,10 @@ async def async_build_admin_config(hass: Any, bridge: Any) -> dict[str, Any]:
         "media_players": catalog["media_players"],
         "sensors": catalog["sensors"],
         "widget_entities": catalog["widget_entities"],
+        "weathers": catalog["weathers"],
+        "calendars": catalog["calendars"],
+        "alarms": catalog["alarms"],
+        "cameras": catalog["cameras"],
         "ha_energy_defaults": {
             "grid_power": default_grid_power,
             "solar_power": default_solar_power,
