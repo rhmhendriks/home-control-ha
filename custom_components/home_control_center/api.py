@@ -99,6 +99,9 @@ class Bridge:
         self.ota_release_cache: dict[str, Any] | None = None
         self.ota_binaries: dict[str, dict[str, Any]] = {}
         self.pending_ota: dict[str, dict[str, Any]] = {}
+        self.pending_screenshot: dict[str, float] = {}
+        self.last_screenshot: dict[str, bytes] = {}
+        self.last_screenshot_meta: dict[str, dict[str, Any]] = {}
         self.active = True
 
     @property
@@ -150,6 +153,9 @@ class Bridge:
             AdminAlarmUsersView,
             AdminOtaView,
             AdminOtaUploadView,
+            ScreenshotUploadView,
+            AdminScreenshotView,
+            AdminScreenshotRequestView,
         ):
             self.hass.http.register_view(view_cls(self.hass))
 
@@ -290,7 +296,114 @@ class DashboardView(BaseView):
         ota_directive = build_display_ota_directive(bridge, profile_id, fw_ver)
         if ota_directive:
             payload["ota"] = ota_directive
+        req_ts = bridge.pending_screenshot.get(profile_id, 0.0)
+        if req_ts and (time.monotonic() - req_ts) < 30.0:
+            payload["capture_screenshot"] = True
+        elif req_ts:
+            bridge.pending_screenshot.pop(profile_id, None)
         return json_no_store(payload)
+
+
+class ScreenshotUploadView(BaseView):
+    """Receive an on-demand JPEG screenshot from an authenticated display."""
+
+    url = "/api/home_control_center/screenshot"
+    name = "api:home_control_center:screenshot"
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Store the latest JPEG frame uploaded by a display."""
+        bridge = current(self.hass)
+        auth = bridge.authenticate(request) if bridge else None
+        if not auth:
+            return json_no_store({"error": "unauthorized"}, 401)
+        profile_id, profile = auth
+        raw = await request.read()
+        if not raw or len(raw) > 1024 * 1024 or not raw.startswith(b"\xff\xd8"):
+            return json_no_store({"error": "invalid_jpeg"}, 400)
+        q = getattr(request, "query", {}) or {}
+        try:
+            w = max(0, min(4096, int(q.get("w", 0))))
+        except ValueError:
+            w = 0
+        try:
+            h = max(0, min(4096, int(q.get("h", 0))))
+        except ValueError:
+            h = 0
+        page = str(q.get("page", ""))[:32]
+        bridge.last_screenshot[profile_id] = bytes(raw)
+        bridge.last_screenshot_meta[profile_id] = {
+            "profile_id": profile_id,
+            "name": profile.get("name", profile_id),
+            "w": w,
+            "h": h,
+            "page": page,
+            "size": len(raw),
+            "ts": time.time(),
+        }
+        bridge.pending_screenshot.pop(profile_id, None)
+        return json_no_store({"ok": True, "size": len(raw)})
+
+
+class AdminScreenshotView(BaseView):
+    """Serve the latest uploaded display screenshot or its metadata to HA admins."""
+
+    url = "/api/home_control_center/admin/screenshot"
+    name = "api:home_control_center:admin:screenshot"
+    requires_auth = True
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Return JPEG bytes or ?meta=1 JSON summary for the selected profile."""
+        user = request.get("hass_user") if hasattr(request, "get") else None
+        if not user or not getattr(user, "is_admin", False):
+            return json_no_store({"error": "forbidden"}, 403)
+        bridge = current(self.hass)
+        if not bridge:
+            return json_no_store({"error": "not_loaded"}, 503)
+        q = getattr(request, "query", {}) or {}
+        pid = str(q.get("profile_id", ""))
+        if not pid:
+            pid = next(iter(bridge.last_screenshot_meta.keys()), "") or next(iter(bridge.profiles.keys()), "")
+        meta = bridge.last_screenshot_meta.get(pid)
+        pending_ts = bridge.pending_screenshot.get(pid, 0.0)
+        pending = bool(pending_ts and (time.monotonic() - pending_ts) < 30.0)
+        if q.get("meta") == "1":
+            return json_no_store({"has_image": pid in bridge.last_screenshot, "pending": pending, "meta": meta})
+        data = bridge.last_screenshot.get(pid)
+        if not data:
+            return json_no_store({"error": "no_screenshot"}, 404)
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+class AdminScreenshotRequestView(BaseView):
+    """Queue an on-demand screenshot capture on the next display poll."""
+
+    url = "/api/home_control_center/admin/screenshot/request"
+    name = "api:home_control_center:admin:screenshot:request"
+    requires_auth = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Mark the display profile so it uploads a screenshot on its next poll."""
+        user = request.get("hass_user") if hasattr(request, "get") else None
+        if not user or not getattr(user, "is_admin", False):
+            return json_no_store({"error": "forbidden"}, 403)
+        bridge = current(self.hass)
+        if not bridge:
+            return json_no_store({"error": "not_loaded"}, 503)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        pid = str((body or {}).get("profile_id", ""))
+        if not pid or pid not in bridge.profiles:
+            pid = next(iter(bridge.profiles.keys()), "")
+        if not pid:
+            return json_no_store({"error": "no_profile"}, 404)
+        bridge.pending_screenshot[pid] = time.monotonic()
+        return json_no_store({"ok": True, "profile_id": pid})
 
 
 class RoomsListView(BaseView):

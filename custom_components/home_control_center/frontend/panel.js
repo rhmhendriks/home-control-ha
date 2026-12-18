@@ -194,6 +194,54 @@ class HomeControlCenterPanel extends HTMLElement {
     }
   }
 
+  async _loadScreenshot(pid = "") {
+    if (!this._hass) return;
+    const q = pid ? `?meta=1&profile_id=${encodeURIComponent(pid)}` : "?meta=1";
+    try {
+      const info = await this._hass.callApi("GET", `home_control_center/admin/screenshot${q}`);
+      this._shotMeta = info.meta || null;
+      this._shotPending = !!info.pending;
+      if (info.has_image && info.meta?.ts !== this._shotLoadedTs) {
+        const imgQ = pid ? `?profile_id=${encodeURIComponent(pid)}&t=${Date.now()}` : `?t=${Date.now()}`;
+        const resp = await this._hass.fetchWithAuth(`/api/home_control_center/admin/screenshot${imgQ}`);
+        if (resp.ok) {
+          const blob = await resp.blob();
+          if (this._shotUrl) URL.revokeObjectURL(this._shotUrl);
+          this._shotUrl = URL.createObjectURL(blob);
+          this._shotLoadedTs = info.meta?.ts;
+        }
+      }
+      this._render();
+    } catch (_) {
+      // ignore if not yet available
+    }
+  }
+
+  async _requestScreenshot() {
+    if (!this._hass) return;
+    const pid = this._selectedId || "";
+    this._shotBusy = true;
+    this._shotPending = true;
+    const prevTs = this._shotMeta?.ts || 0;
+    this._render();
+    try {
+      await this._hass.callApi("POST", "home_control_center/admin/screenshot/request", { profile_id: pid });
+      for (let i = 0; i < 14; i++) {
+        await new Promise((r) => setTimeout(r, 1200));
+        await this._loadScreenshot(pid);
+        if (this._shotMeta?.ts && this._shotMeta.ts !== prevTs) {
+          this._showToast("Nieuwe schermafbeelding ontvangen!");
+          break;
+        }
+      }
+    } catch (err) {
+      this._showToast(`Screenshot mislukt: ${err?.message || err}`, true);
+    } finally {
+      this._shotBusy = false;
+      this._render();
+    }
+  }
+
   async _loadOta(force = false) {
     if (!this._hass) return;
     this._otaLoading = true;
@@ -1229,6 +1277,28 @@ class HomeControlCenterPanel extends HTMLElement {
     );
 
     return `
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">📸 Scherm meekijken (Screenshot)</h3>
+            <div class="card-sub">Maak op verzoek een live JPEG-screenshot van het scherm (inclusief rustscherm) om visuele bugs te bekijken.</div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary btn-sm" id="btn-take-screenshot" ${this._shotBusy ? "disabled" : ""}>${this._shotBusy ? "Bezig…" : "Maak screenshot"}</button>
+            ${this._shotUrl ? `<a class="btn btn-sm" href="${this._shotUrl}" download="home-control-screenshot.jpg" style="text-decoration:none;">Download .jpg</a>` : ""}
+          </div>
+        </div>
+        ${
+          this._shotUrl
+            ? `<div style="margin-top:8px;">
+                <img src="${this._shotUrl}" alt="Scherm screenshot" style="max-width:100%;max-height:420px;border-radius:10px;border:1px solid var(--divider-color,rgba(255,255,255,0.12));display:block;"/>
+                <div style="font-size:12px;opacity:0.75;margin-top:6px;">
+                  Pagina: <strong>${esc(this._shotMeta?.page || "?")}</strong> · ${this._shotMeta?.w || 0}×${this._shotMeta?.h || 0} · ${this._shotMeta?.size ? (this._shotMeta.size / 1024).toFixed(0) + " KB" : ""} · ${this._shotMeta?.ts ? new Date(this._shotMeta.ts * 1000).toLocaleTimeString("nl-NL") : ""}
+                </div>
+              </div>`
+            : `<div style="font-size:12px;opacity:0.7;">${this._shotPending ? "Wachten tot het scherm de screenshot uploadt (meestal 2–5 sec)…" : "Nog geen screenshot opgehaald."}</div>`
+        }
+      </div>
       <div class="grid-2">
         <div class="card">
           <div class="card-header">
@@ -1709,6 +1779,9 @@ class HomeControlCenterPanel extends HTMLElement {
     on("#in-timezone", "change", (e) => {
       this._draft.display.timezone = e.target.value;
       this._markDirty(false);
+    });
+    on("#btn-take-screenshot", "click", () => {
+      this._requestScreenshot();
     });
     onAll("[data-del-radio]", "click", (_, el) => {
       this._profileAction("remove_radio_favorite", { media_id: el.getAttribute("data-del-radio") });
