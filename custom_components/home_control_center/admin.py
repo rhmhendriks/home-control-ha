@@ -255,7 +255,7 @@ def _collect_entity_catalog(hass: Any) -> dict[str, list[dict[str, Any]]]:
         if "." not in eid:
             continue
         reg_entry = ent_reg.async_get(eid)
-        if reg_entry and (reg_entry.disabled_by or reg_entry.hidden_by):
+        if reg_entry and reg_entry.disabled_by:
             continue
         domain = eid.split(".", 1)[0]
         attrs = getattr(st, "attributes", {}) or {}
@@ -267,7 +267,7 @@ def _collect_entity_catalog(hass: Any) -> dict[str, list[dict[str, Any]]]:
 
         if domain == "media_player":
             media_players.append({"id": eid, "name": name, "state": state_val})
-        elif domain == "sensor":
+        elif domain in ("sensor", "number", "input_number", "counter"):
             sensors.append(
                 {
                     "id": eid,

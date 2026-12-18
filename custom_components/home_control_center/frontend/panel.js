@@ -90,6 +90,7 @@ class HomeControlCenterPanel extends HTMLElement {
     this._toast = null;
     this._toastTimer = null;
     this._sensorSearch = "";
+    this._sensorEnergyOnly = false;
     this._widgetSearch = "";
   }
 
@@ -583,15 +584,30 @@ class HomeControlCenterPanel extends HTMLElement {
     `;
   }
 
-  _sensorOptionsHtml(selectedId, allowEmptyLabel = null, filterText = "") {
+  _isEnergySensor(s) {
+    const dc = (s.device_class || "").toLowerCase();
+    const u = (s.unit || "").trim();
+    if (["power", "energy", "gas", "water", "monetary", "battery", "temperature", "humidity"].includes(dc)) {
+      return true;
+    }
+    return ["W", "kW", "kWh", "Wh", "m³", "m3", "L", "l", "€", "EUR", "°C", "%"].includes(u);
+  }
+
+  _sensorOptionsHtml(selectedId, allowEmptyLabel = null, filterText = "", energyOnly = false) {
     const q = (filterText || "").trim().toLowerCase();
-    const sensors = (this._config?.sensors || []).filter((s) => {
+    const allSensors = this._config?.sensors || [];
+    const sensors = allSensors.filter((s) => {
       if (s.id === selectedId) return true;
+      if (energyOnly && !this._isEnergySensor(s)) return false;
       if (!q) return true;
-      return s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q) || (s.unit || "").toLowerCase().includes(q);
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q) ||
+        (s.unit || "").toLowerCase().includes(q)
+      );
     });
     let html = allowEmptyLabel !== null ? `<option value="">${esc(allowEmptyLabel)}</option>` : "";
-    for (const s of sensors.slice(0, 350)) {
+    for (const s of sensors) {
       const valHint = s.state !== null ? ` (${s.state}${s.unit ? " " + s.unit : ""})` : "";
       html += `<option value="${esc(s.id)}" ${s.id === selectedId ? "selected" : ""}>${esc(s.name)}${esc(valHint)} — ${esc(s.id)}</option>`;
     }
@@ -1104,8 +1120,8 @@ class HomeControlCenterPanel extends HTMLElement {
                 ? `<div class="row">
                     <input type="text" id="in-widget-search" class="grow" placeholder="Zoek sensor/widget…" value="${esc(this._widgetSearch)}"/>
                     <select id="in-widget-add" class="grow">
-                      <option value="">+ Widget toevoegen…</option>
-                      ${availWidgets.slice(0, 150).map((w) => `<option value="${esc(w.id)}">${esc(w.name)} (${esc(w.id)})</option>`).join("")}
+                      <option value="">+ Widget toevoegen (${availWidgets.length})…</option>
+                      ${availWidgets.map((w) => `<option value="${esc(w.id)}">${esc(w.name)} (${esc(w.id)})</option>`).join("")}
                     </select>
                   </div>`
                 : ""
@@ -1235,7 +1251,7 @@ class HomeControlCenterPanel extends HTMLElement {
           <div class="field">
             <label>Vermogenssensor (leeg = automatisch uit HA Energy${haDefaults.grid_power ? ": " + haDefaults.grid_power : ""})</label>
             <select id="in-hero-entity">
-              ${this._sensorOptionsHtml(hero.entity_id || "", "Automatisch (HA Energy / P1 meter)")}
+              ${this._sensorOptionsHtml(hero.entity_id || "", "Automatisch (HA Energy / P1 meter)", this._sensorSearch, this._sensorEnergyOnly)}
             </select>
           </div>
 
@@ -1274,7 +1290,7 @@ class HomeControlCenterPanel extends HTMLElement {
             <div class="field">
               <label>Omvormer / zonne-vermogen sensor (W)${haDefaults.solar_power ? " · HA standaard: " + haDefaults.solar_power : ""}</label>
               <select id="in-solar-entity">
-                ${this._sensorOptionsHtml(solar.entity_id || "", "Automatisch (HA Energy zon)")}
+                ${this._sensorOptionsHtml(solar.entity_id || "", "Automatisch (HA Energy zon)", this._sensorSearch, this._sensorEnergyOnly)}
               </select>
             </div>
             <div class="row">
@@ -1299,7 +1315,10 @@ class HomeControlCenterPanel extends HTMLElement {
             <div class="card-sub">Kies tot 5 extra sensoren (bijv. Water vandaag, Gas vandaag, Warmtepomp nu, Batterij %). Stel per cirkel het doel (100% vol) en de kleur in.</div>
           </div>
           <div class="row">
-            <input type="text" id="in-sensor-search" placeholder="Filter sensoren…" value="${esc(this._sensorSearch)}" style="width:190px;"/>
+            <button class="btn btn-sm ${this._sensorEnergyOnly ? "btn-primary" : ""}" id="btn-energy-only" title="Toon alleen vermogen/energie/gas/water/klimaat sensoren">
+              ${this._sensorEnergyOnly ? "⚡ Alleen energie/klimaat" : `Alle sensoren (${(this._config?.sensors || []).length})`}
+            </button>
+            <input type="text" id="in-sensor-search" placeholder="Zoek sensor op naam of id…" value="${esc(this._sensorSearch)}" style="width:210px;"/>
             <button class="btn btn-primary btn-sm" id="btn-add-ring" ${rings.length >= 5 ? "disabled" : ""}>+ Cirkel toevoegen</button>
           </div>
         </div>
@@ -1317,7 +1336,7 @@ class HomeControlCenterPanel extends HTMLElement {
                       <div class="grow" style="min-width:220px;">
                         <label style="font-size:11px;opacity:0.75;display:block;margin-bottom:4px;">Sensor #${idx + 1}</label>
                         <select data-ring-entity="${idx}">
-                          ${this._sensorOptionsHtml(r.entity_id, "Kies sensor…", this._sensorSearch)}
+                          ${this._sensorOptionsHtml(r.entity_id, "Kies sensor…", this._sensorSearch, this._sensorEnergyOnly)}
                         </select>
                       </div>
                       <div style="width:150px;">
@@ -1369,7 +1388,7 @@ class HomeControlCenterPanel extends HTMLElement {
                     <div class="ring-item">
                       <div class="row" style="margin-bottom:6px;">
                         <select class="grow" data-bar-entity="${idx}">
-                          ${this._sensorOptionsHtml(b.entity_id, "Kies sensor…", this._sensorSearch)}
+                          ${this._sensorOptionsHtml(b.entity_id, "Kies sensor…", this._sensorSearch, this._sensorEnergyOnly)}
                         </select>
                         <input type="color" data-bar-color="${idx}" value="${esc(b.color || "#E2E8F0")}"/>
                         <button class="btn btn-sm btn-danger" data-bar-del="${idx}">×</button>
@@ -1578,6 +1597,11 @@ class HomeControlCenterPanel extends HTMLElement {
     on("#in-solar-col", "input", (e) => {
       this._draft.energy.solar.color = e.target.value.toUpperCase();
       this._markDirty();
+    });
+
+    on("#btn-energy-only", "click", () => {
+      this._sensorEnergyOnly = !this._sensorEnergyOnly;
+      this._render();
     });
 
     on("#in-sensor-search", "input", (e) => {
