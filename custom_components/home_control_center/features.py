@@ -905,6 +905,18 @@ class CameraSnapView(HomeAssistantView):
         except ValueError:
             w, h = 320, 180
         fmt = q.get("fmt", "rgb565")
+        is_live = q.get("live") == "1"
+        if is_live and fmt != "jpeg" and getattr(bridge, "live_cam", None) is not None:
+            lw = max(80, min(MAX_SNAP_W, w))
+            lh = max(60, min(MAX_SNAP_H, h))
+            live_frame = await bridge.live_cam.async_get_live_frame(self.hass, entity_id, lw, lh)
+            if live_frame:
+                return web.Response(
+                    body=live_frame,
+                    status=200,
+                    content_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"},
+                )
         res = await async_get_camera_snapshot(self.hass, profile, entity_id, w, h, fmt)
         if not res:
             return web.Response(status=204)

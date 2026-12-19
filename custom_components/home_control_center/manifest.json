@@ -1,7 +1,7 @@
 {
   "domain": "home_control_center",
   "name": "Home Control Center",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "config_flow": true,
   "dependencies": ["http", "frontend", "panel_custom"],
   "after_dependencies": ["recorder", "energy", "media_source"],

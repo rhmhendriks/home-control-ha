@@ -105,6 +105,9 @@ class Bridge:
         self.pending_logs: dict[str, float] = {}
         self.last_logs: dict[str, str] = {}
         self.last_logs_meta: dict[str, dict[str, Any]] = {}
+        from .live_cam import LiveCameraHub  # noqa: PLC0415
+
+        self.live_cam = LiveCameraHub()
         self.active = True
 
     @property
