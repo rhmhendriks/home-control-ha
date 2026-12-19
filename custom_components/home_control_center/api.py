@@ -965,6 +965,10 @@ def _build_ambient_energy_gauges(
     today_water_m3: float | None,
     today_cost_eur: float | None,
     ha_sources: dict[str, Any] | None = None,
+    today_solar_kwh: float | None = None,
+    today_low_carbon_kwh: float | None = None,
+    today_grid_cost_eur: float | None = None,
+    today_gas_cost_eur: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Build HomeWizard-style hero ring, optional solar mini-ring, secondary rings (0-5), and bars (0-3)."""
     hero_cfg = cfg.get("hero") if isinstance(cfg.get("hero"), dict) else {}
@@ -1078,6 +1082,40 @@ def _build_ambient_energy_gauges(
             else:
                 continue
             if not isinstance(eid, str) or not eid:
+                continue
+            virtual_map: dict[str, tuple[str, float | None, str, str, float]] = {
+                "energy.grid_kwh": ("Stroom vandaag", today_grid_kwh, "kWh", "day", 20.0),
+                "energy.return_kwh": ("Teruglevering", today_return_kwh, "kWh", "day", 20.0),
+                "energy.solar_kwh": ("Zonne-energie", today_solar_kwh, "kWh", "day", 25.0),
+                "energy.gas_m3": ("Gas vandaag", today_gas_m3, "m³", "day", 10.0),
+                "energy.water_m3": ("Water vandaag", today_water_m3, "m³", "day", 0.5),
+                "energy.low_carbon_kwh": ("Koolstofarm", today_low_carbon_kwh, "kWh", "day", 20.0),
+                "energy.cost_grid_eur": ("Stroom kosten", today_grid_cost_eur, "€", "day", 15.0),
+                "energy.cost_gas_eur": ("Gas kosten", today_gas_cost_eur, "€", "day", 10.0),
+                "energy.cost_total_eur": ("Totale kosten", today_cost_eur, "€", "day", 20.0),
+            }
+            if eid in virtual_map:
+                v_name, v_val, v_unit, v_scope, v_def_goal = virtual_map[eid]
+                try:
+                    goal = float(raw_goal) if raw_goal is not None else v_def_goal
+                except (TypeError, ValueError):
+                    goal = v_def_goal
+                if goal <= 0.0:
+                    goal = v_def_goal
+                v_state = f"{v_val:.2f}" if (v_val is not None and v_unit == "€") else (_format_period_value(v_val, v_unit) if v_val is not None else None)
+                out.append(
+                    {
+                        "id": eid,
+                        "name": custom_label or v_name,
+                        "state": v_state,
+                        "unit": v_unit,
+                        "scope": v_scope,
+                        "numeric": round(v_val, 3) if v_val is not None else None,
+                        "goal": goal,
+                        "progress": _compute_progress(v_val, goal),
+                        "color": sanitize_hex_color(raw_color, palette[idx % len(palette)]),
+                    }
+                )
                 continue
             obj = _serialize_entity(hass, entities, eid, allow_hidden=True)
             if not obj:
@@ -2015,11 +2053,42 @@ async def _async_build_energy(
     today_return_kwh = _sum_change(today_stats, grid_to_ids)
     if grid_to_ids and today_return_kwh is None and today_stats:
         today_return_kwh = 0.0
+    today_solar_kwh = _sum_change(today_stats, solar_ids)
     today_gas_m3 = _sum_change(today_stats, gas_ids)
     today_water_m3 = _sum_change(today_stats, water_ids)
-    today_cost_pos = _sum_change(today_stats, cost_ids, allow_negative=True)
+    today_grid_cost_raw = _sum_change(today_stats, list(ha_sources["grid_cost"]), allow_negative=True)
+    today_gas_cost_raw = _sum_change(today_stats, list(ha_sources["gas_cost"]), allow_negative=True)
     today_comp_val = _sum_change(today_stats, comp_ids, allow_negative=True) if comp_ids else None
-    today_cost_eur = round(today_cost_pos - (today_comp_val or 0.0), 2) if today_cost_pos is not None else None
+
+    # Optional user-configured fallback prices (€/kWh, €/m³) when HA/HomeWizard lacks live cost sensors.
+    try:
+        fb_grid_price = float(cfg["grid_price_eur"]) if cfg.get("grid_price_eur") not in (None, "") else None
+    except (TypeError, ValueError):
+        fb_grid_price = None
+    try:
+        fb_gas_price = float(cfg["gas_price_eur"]) if cfg.get("gas_price_eur") not in (None, "") else None
+    except (TypeError, ValueError):
+        fb_gas_price = None
+
+    today_grid_cost_eur = (
+        round(today_grid_cost_raw - (today_comp_val or 0.0), 2)
+        if today_grid_cost_raw is not None
+        else (round(today_grid_kwh * fb_grid_price, 2) if (today_grid_kwh is not None and fb_grid_price is not None and fb_grid_price > 0) else None)
+    )
+    today_gas_cost_eur = (
+        round(today_gas_cost_raw, 2)
+        if today_gas_cost_raw is not None
+        else (round(today_gas_m3 * fb_gas_price, 2) if (today_gas_m3 is not None and fb_gas_price is not None and fb_gas_price > 0) else None)
+    )
+    today_cost_pos = _sum_change(today_stats, cost_ids, allow_negative=True)
+    if today_cost_pos is not None:
+        today_cost_eur: float | None = round(today_cost_pos - (today_comp_val or 0.0), 2)
+    elif today_grid_cost_eur is not None or today_gas_cost_eur is not None:
+        today_cost_eur = round((today_grid_cost_eur or 0.0) + (today_gas_cost_eur or 0.0), 2)
+    else:
+        today_cost_eur = None
+
+    today_low_carbon_kwh = _compute_low_carbon_kwh(hass, today_stats, grid_from_ids, fossil_id)
 
     hero, solar_ring, rings, bars = _build_ambient_energy_gauges(
         hass,
@@ -2037,6 +2106,10 @@ async def _async_build_energy(
         today_water_m3,
         today_cost_eur,
         ha_sources=ha_sources,
+        today_solar_kwh=today_solar_kwh,
+        today_low_carbon_kwh=today_low_carbon_kwh,
+        today_grid_cost_eur=today_grid_cost_eur,
+        today_gas_cost_eur=today_gas_cost_eur,
     )
 
     flow = {

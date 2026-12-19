@@ -814,7 +814,7 @@ class HomeControlCenterPanel extends HTMLElement {
     return ["W", "kW", "kWh", "Wh", "m³", "m3", "L", "l", "€", "EUR", "°C", "%"].includes(u);
   }
 
-  _sensorOptionsHtml(selectedId, allowEmptyLabel = null, filterText = "", energyOnly = false) {
+  _sensorOptionsHtml(selectedId, allowEmptyLabel = null, filterText = "", energyOnly = false, includeVirtual = false) {
     const q = (filterText || "").trim().toLowerCase();
     const allSensors = this._config?.sensors || [];
     const sensors = allSensors.filter((s) => {
@@ -828,10 +828,29 @@ class HomeControlCenterPanel extends HTMLElement {
       );
     });
     let html = allowEmptyLabel !== null ? `<option value="">${esc(allowEmptyLabel)}</option>` : "";
+    if (includeVirtual) {
+      const virtualItems = [
+        { id: "energy.cost_grid_eur", label: "Stroom kosten vandaag (€)" },
+        { id: "energy.cost_gas_eur", label: "Gas kosten vandaag (€)" },
+        { id: "energy.cost_total_eur", label: "Totale kosten vandaag (€)" },
+        { id: "energy.grid_kwh", label: "Stroom verbruik vandaag (kWh)" },
+        { id: "energy.return_kwh", label: "Teruglevering vandaag (kWh)" },
+        { id: "energy.solar_kwh", label: "Omvormer / Zon vandaag (kWh)" },
+        { id: "energy.gas_m3", label: "Gas verbruik vandaag (m³)" },
+        { id: "energy.water_m3", label: "Water verbruik vandaag (m³)" },
+        { id: "energy.low_carbon_kwh", label: "Koolstofarm vandaag (kWh)" },
+      ];
+      html += `<optgroup label="HA Energiedashboard (aanbevolen)">`;
+      for (const v of virtualItems) {
+        html += `<option value="${esc(v.id)}" ${v.id === selectedId ? "selected" : ""}>⚡ ${esc(v.label)}</option>`;
+      }
+      html += `</optgroup><optgroup label="Geavanceerd: andere entiteit">`;
+    }
     for (const s of sensors) {
       const valHint = s.state !== null ? ` (${s.state}${s.unit ? " " + s.unit : ""})` : "";
       html += `<option value="${esc(s.id)}" ${s.id === selectedId ? "selected" : ""}>${esc(s.name)}${esc(valHint)} — ${esc(s.id)}</option>`;
     }
+    if (includeVirtual) html += `</optgroup>`;
     return html;
   }
 
@@ -1612,7 +1631,7 @@ class HomeControlCenterPanel extends HTMLElement {
                       <div class="grow" style="min-width:220px;">
                         <label style="font-size:11px;opacity:0.75;display:block;margin-bottom:4px;">Sensor #${idx + 1}</label>
                         <select data-ring-entity="${idx}">
-                          ${this._sensorOptionsHtml(r.entity_id, "Kies sensor…", this._sensorSearch, this._sensorEnergyOnly)}
+                          ${this._sensorOptionsHtml(r.entity_id, "Kies metric of sensor…", this._sensorSearch, this._sensorEnergyOnly, true)}
                         </select>
                       </div>
                       <div style="width:150px;">
@@ -1664,7 +1683,7 @@ class HomeControlCenterPanel extends HTMLElement {
                     <div class="ring-item">
                       <div class="row" style="margin-bottom:6px;">
                         <select class="grow" data-bar-entity="${idx}">
-                          ${this._sensorOptionsHtml(b.entity_id, "Kies sensor…", this._sensorSearch, this._sensorEnergyOnly)}
+                          ${this._sensorOptionsHtml(b.entity_id, "Kies metric of sensor…", this._sensorSearch, this._sensorEnergyOnly, true)}
                         </select>
                         <input type="color" data-bar-color="${idx}" value="${esc(b.color || "#E2E8F0")}"/>
                         <button class="btn btn-sm btn-danger" data-bar-del="${idx}">×</button>
@@ -1677,6 +1696,21 @@ class HomeControlCenterPanel extends HTMLElement {
                   })
                   .join("")
           }
+          <div class="ring-item" style="margin-top:12px;">
+            <div style="font-size:12px;opacity:0.75;margin-bottom:8px;">
+              <strong>Kosten-tarief fallback (optioneel):</strong> HomeWizard stuurt zelf geen €-bedragen naar HA. Vul hier je vaste tarief in als je in het HA Energiedashboard nog geen prijs/tariefsensor hebt ingesteld.
+            </div>
+            <div class="row">
+              <div class="field grow" style="margin:0;">
+                <label>Stroomprijs (€/kWh)</label>
+                <input type="number" id="in-grid-price" min="0" step="0.001" placeholder="bijv. 0.28" value="${esc(e.grid_price_eur ?? "")}"/>
+              </div>
+              <div class="field grow" style="margin:0;">
+                <label>Gasprijs (€/m³)</label>
+                <input type="number" id="in-gas-price" min="0" step="0.001" placeholder="bijv. 1.35" value="${esc(e.gas_price_eur ?? "")}"/>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -2027,6 +2061,14 @@ class HomeControlCenterPanel extends HTMLElement {
       const idx = Number(el.getAttribute("data-bar-del"));
       this._draft.energy.bars.splice(idx, 1);
       this._markDirty();
+    });
+    on("#in-grid-price", "input", (e) => {
+      this._draft.energy.grid_price_eur = e.target.value === "" ? null : Number(e.target.value);
+      this._markDirty(false);
+    });
+    on("#in-gas-price", "input", (e) => {
+      this._draft.energy.gas_price_eur = e.target.value === "" ? null : Number(e.target.value);
+      this._markDirty(false);
     });
 
     // Favorites toggle

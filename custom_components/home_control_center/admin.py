@@ -199,6 +199,17 @@ def validate_admin_profile_payload(
         if len(favorites) >= MAX_ENERGY_FAVORITES:
             break
 
+    grid_price_raw = raw_energy.get("grid_price_eur", old_energy.get("grid_price_eur"))
+    gas_price_raw = raw_energy.get("gas_price_eur", old_energy.get("gas_price_eur"))
+    try:
+        grid_price_eur = round(float(grid_price_raw), 4) if grid_price_raw not in (None, "") and float(grid_price_raw) >= 0 else None
+    except (TypeError, ValueError):
+        grid_price_eur = None
+    try:
+        gas_price_eur = round(float(gas_price_raw), 4) if gas_price_raw not in (None, "") and float(gas_price_raw) >= 0 else None
+    except (TypeError, ValueError):
+        gas_price_eur = None
+
     energy_saved: dict[str, Any] = {
         **old_energy,
         "layout": layout,
@@ -210,6 +221,8 @@ def validate_admin_profile_payload(
         "favorites": favorites,
         "grid_power": hero_eid,
         "solar_power": solar_eid if solar_cfg["enabled"] else old_energy.get("solar_power"),
+        "grid_price_eur": grid_price_eur,
+        "gas_price_eur": gas_price_eur,
     }
 
     # Optional Ambient (Weather & Calendar), Security (Alarm), Cameras, and Assist settings.
@@ -459,6 +472,8 @@ async def async_build_admin_config(hass: Any, bridge: Any) -> dict[str, Any]:
                     },
                     "rings": rings_cfg,
                     "bars": bars_cfg,
+                    "grid_price_eur": cfg_e.get("grid_price_eur"),
+                    "gas_price_eur": cfg_e.get("gas_price_eur"),
                     "devices": list(cfg_e.get("devices") or []),
                     "favorites": list(cfg_e.get("favorites") or []),
                 },

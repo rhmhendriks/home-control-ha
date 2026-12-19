@@ -548,32 +548,65 @@ def validate_alarm_action(
     return "alarm_control_panel", action, service_data
 
 
+_CAM_SUFFIX_MAP = (
+    (" laatste opname", "Laatste opname", False),
+    (" last recording", "Laatste opname", False),
+    (" live-weergave", "Live-weergave", True),
+    (" live weergave", "Live-weergave", True),
+    (" live view", "Live-weergave", True),
+    (" live", "Live-weergave", True),
+)
+
+
+def _split_camera_label(friendly_name: str) -> tuple[str, str, bool]:
+    """Split a Ring/camera friendly name into (group_name, view_label, is_live)."""
+    raw = (friendly_name or "").strip()
+    low = raw.lower()
+    for suffix, label, is_live in _CAM_SUFFIX_MAP:
+        if low.endswith(suffix):
+            base = raw[: len(raw) - len(suffix)].strip(" -_:")
+            return (base or raw), label, is_live
+    return raw, "Bekijken", True
+
+
 def build_cameras_list(hass: Any, profile: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return configured or auto-discovered camera.* entities for the Camera's page."""
-    cfg_cams = [c for c in (profile.get("cameras") or []) if isinstance(c, str) and c.startswith("camera.")][:MAX_CAMERAS]
-    out: list[dict[str, Any]] = []
+    """Return physical cameras grouped by device/base name with per-entity view buttons."""
+    cfg_cams = [c for c in (profile.get("cameras") or []) if isinstance(c, str) and c.startswith("camera.")]
     if cfg_cams:
-        for cid in cfg_cams:
-            st = hass.states.get(cid)
-            if not st:
-                continue
-            out.append(
-                {
-                    "id": cid,
-                    "name": getattr(st, "name", None) or cid,
-                    "state": None if st.state in ("unavailable", "unknown", "") else st.state,
-                }
-            )
+        states = [hass.states.get(cid) for cid in cfg_cams if hass.states.get(cid)]
     else:
-        for st in _all_domain_states(hass, "camera")[:MAX_CAMERAS]:
-            out.append(
-                {
-                    "id": st.entity_id,
-                    "name": getattr(st, "name", None) or st.entity_id,
-                    "state": None if st.state in ("unavailable", "unknown", "") else st.state,
-                }
-            )
-    return out
+        states = [
+            st
+            for st in _all_domain_states(hass, "camera")
+            if getattr(st, "state", None) not in ("unavailable", "unknown", "")
+        ]
+
+    ent_reg = entity_registry.async_get(hass)
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for st in states:
+        cid = st.entity_id
+        fname = getattr(st, "name", None) or cid
+        base_name, view_label, is_live = _split_camera_label(fname)
+        entry = ent_reg.async_get(cid)
+        dev_id = getattr(entry, "device_id", None) if entry else None
+        gkey = f"dev:{dev_id}" if dev_id else f"name:{base_name.lower()}"
+        if gkey not in grouped:
+            grouped[gkey] = {
+                "id": cid,
+                "name": base_name,
+                "state": None if st.state in ("unavailable", "unknown", "") else st.state,
+                "views": [],
+            }
+            order.append(gkey)
+        grp = grouped[gkey]
+        if len(grp["views"]) < 3:
+            grp["views"].append({"id": cid, "label": view_label, "live": is_live})
+        # Prefer recording/last-recording as the default display state id if present, otherwise first.
+        if grp["state"] is None and st.state not in ("unavailable", "unknown", ""):
+            grp["state"] = st.state
+
+    return [grouped[k] for k in order[:MAX_CAMERAS]]
 
 
 def _convert_camera_image(raw_bytes: bytes, width: int, height: int, fmt: str) -> tuple[bytes, str] | None:
