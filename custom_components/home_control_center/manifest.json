@@ -1,11 +1,11 @@
 {
   "domain": "home_control_center",
   "name": "Home Control Center",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "config_flow": true,
   "dependencies": ["http", "frontend", "panel_custom"],
   "after_dependencies": ["recorder", "energy", "media_source"],
-  "requirements": [],
+  "requirements": ["aiortc>=1.9.0"],
   "codeowners": ["@rhmhendriks"],
   "documentation": "https://github.com/rhmhendriks/home-control-ha",
   "issue_tracker": "https://github.com/rhmhendriks/home-control-ha/issues",

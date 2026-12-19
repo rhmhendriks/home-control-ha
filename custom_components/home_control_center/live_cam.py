@@ -111,6 +111,7 @@ class LiveCameraHub:
 
     def __init__(self) -> None:
         self._workers: dict[tuple[str, int, int], _CameraWorker] = {}
+        self._webrtc_workers: dict[tuple[str, int, int], Any] = {}
 
     async def async_get_live_frame(
         self,
@@ -119,18 +120,16 @@ class LiveCameraHub:
         width: int,
         height: int,
     ) -> bytes | None:
-        """Return the newest raw RGB565 frame for entity_id, starting ffmpeg if needed."""
-        if not shutil.which("ffmpeg"):
-            return None
-
+        """Return the newest raw RGB565 frame via direct WebRTC (Ring) or ffmpeg (RTSP/HLS)."""
         key = (entity_id, width, height)
-        worker = self._workers.get(key)
-        if worker and worker.task and not worker.task.done():
-            worker.last_access = time.monotonic()
-            return worker.latest_frame
 
-        # Resolve the best live stream URL from Home Assistant (RTSP/HLS/go2rtc/ring-mqtt),
-        # or fall back to a Ring/camera MP4 video_url if no live stream source exists.
+        # 1. Reuse active WebRTC worker if running.
+        w_rtc = self._webrtc_workers.get(key)
+        if w_rtc and w_rtc.task and not w_rtc.task.done() and not w_rtc.failed:
+            w_rtc.last_access = time.monotonic()
+            return w_rtc.latest_frame
+
+        # 2. Check if entity supports native HA WebRTC (no RTSP stream_source, e.g. Ring).
         stream_url: str | None = None
         try:
             from homeassistant.components.camera import async_get_stream_source  # noqa: PLC0415
@@ -138,6 +137,34 @@ class LiveCameraHub:
             stream_url = await async_get_stream_source(hass, entity_id)
         except Exception:  # noqa: BLE001
             stream_url = None
+
+        if not stream_url:
+            from .webrtc_cam import WebRTCCameraWorker, _get_camera_entity  # noqa: PLC0415
+
+            cam_ent = _get_camera_entity(hass, entity_id)
+            if cam_ent is not None and hasattr(cam_ent, "async_handle_async_webrtc_offer"):
+                w_rtc = WebRTCCameraWorker(hass, entity_id, width, height)
+                self._webrtc_workers[key] = w_rtc
+                w_rtc.start()
+                # Wait up to ~5s for the very first live WebRTC frame (Ring wake-up).
+                for _ in range(50):
+                    if w_rtc.latest_frame is not None:
+                        return w_rtc.latest_frame
+                    if w_rtc.failed or (w_rtc.task and w_rtc.task.done()):
+                        break
+                    await asyncio.sleep(0.1)
+                if w_rtc.latest_frame is not None:
+                    return w_rtc.latest_frame
+                if not w_rtc.failed:
+                    return None
+
+        if not shutil.which("ffmpeg"):
+            return None
+
+        worker = self._workers.get(key)
+        if worker and worker.task and not worker.task.done():
+            worker.last_access = time.monotonic()
+            return worker.latest_frame
 
         if not stream_url:
             st = hass.states.get(entity_id)
