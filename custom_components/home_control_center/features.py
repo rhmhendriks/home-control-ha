@@ -656,14 +656,19 @@ async def async_get_camera_snapshot(
     fmt: str = "rgb565",
 ) -> tuple[bytes, str] | None:
     """Fetch a live snapshot from an allowed HA camera.* entity and scale it for the display."""
-    allowed_ids: set[str] = set()
-    for c in build_cameras_list(hass, profile):
-        allowed_ids.add(c["id"])
-        for vw in c.get("views") or []:
-            if isinstance(vw, dict) and vw.get("id"):
-                allowed_ids.add(vw["id"])
-    if entity_id not in allowed_ids:
-        _LOGGER.warning("Camera snapshot rejected (not in allowed_ids): %s", entity_id)
+    cfg_cams = [c for c in (profile.get("cameras") or []) if isinstance(c, str) and c.startswith("camera.")]
+    if cfg_cams:
+        allowed_ids: set[str] = set()
+        for c in build_cameras_list(hass, profile):
+            allowed_ids.add(c["id"])
+            for vw in c.get("views") or []:
+                if isinstance(vw, dict) and vw.get("id"):
+                    allowed_ids.add(vw["id"])
+        if entity_id not in allowed_ids:
+            _LOGGER.warning("Camera snapshot rejected (not in configured cameras): %s", entity_id)
+            return None
+    elif not hass.states.get(entity_id):
+        _LOGGER.warning("Camera snapshot rejected (unknown entity): %s", entity_id)
         return None
     w = max(80, min(MAX_SNAP_W, width))
     h = max(60, min(MAX_SNAP_H, height))
@@ -678,8 +683,12 @@ async def async_get_camera_snapshot(
         _LOGGER.warning("Failed fetching snapshot from %s", entity_id, exc_info=True)
         return None
     if not raw:
+        _LOGGER.warning("Camera snapshot empty response from %s", entity_id)
         return None
-    return await hass.async_add_executor_job(_convert_camera_image, raw, w, h, out_fmt)
+    conv = await hass.async_add_executor_job(_convert_camera_image, raw, w, h, out_fmt)
+    if not conv:
+        _LOGGER.warning("Camera snapshot conversion returned None for %s (%d bytes)", entity_id, len(raw))
+    return conv
 
 
 def build_assist_config(hass: Any, profile: dict[str, Any]) -> dict[str, Any]:
