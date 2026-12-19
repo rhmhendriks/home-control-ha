@@ -656,7 +656,12 @@ async def async_get_camera_snapshot(
     fmt: str = "rgb565",
 ) -> tuple[bytes, str] | None:
     """Fetch a live snapshot from an allowed HA camera.* entity and scale it for the display."""
-    allowed_ids = {c["id"] for c in build_cameras_list(hass, profile)}
+    allowed_ids: set[str] = set()
+    for c in build_cameras_list(hass, profile):
+        allowed_ids.add(c["id"])
+        for vw in c.get("views") or []:
+            if isinstance(vw, dict) and vw.get("id"):
+                allowed_ids.add(vw["id"])
     if entity_id not in allowed_ids:
         return None
     w = max(80, min(MAX_SNAP_W, width))
