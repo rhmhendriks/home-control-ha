@@ -206,7 +206,7 @@ class HomeControlCenterPanel extends HTMLElement {
         const resp = await this._hass.fetchWithAuth(`/api/home_control_center/admin/screenshot${imgQ}`);
         if (resp.ok) {
           const blob = await resp.blob();
-          if (this._shotUrl) URL.revokeObjectURL(this._shotUrl);
+          if (this._shotUrl && !this._burstBusy) URL.revokeObjectURL(this._shotUrl);
           this._shotUrl = URL.createObjectURL(blob);
           this._shotLoadedTs = info.meta?.ts;
         }
@@ -267,6 +267,84 @@ class HomeControlCenterPanel extends HTMLElement {
       this._showToast(`Logs ophalen mislukt: ${err?.message || err}`, true);
     } finally {
       this._logsBusy = false;
+      this._render();
+    }
+  }
+
+  async _recordVideoBurst() {
+    if (!this._hass || this._burstBusy) return;
+    const pid = this._selectedId || "";
+    const total = 6;
+    this._burstBusy = true;
+    this._burstFrames = [];
+    this._burstProgress = `0/${total}`;
+    if (this._burstVideoUrl) {
+      URL.revokeObjectURL(this._burstVideoUrl);
+      this._burstVideoUrl = null;
+    }
+    this._render();
+    try {
+      for (let f = 0; f < total; f++) {
+        this._burstProgress = `${f + 1}/${total}`;
+        const prevTs = this._shotMeta?.ts || 0;
+        await this._hass.callApi("POST", "home_control_center/admin/screenshot/request", { profile_id: pid });
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          await this._loadScreenshot(pid);
+          if (this._shotMeta?.ts && this._shotMeta.ts !== prevTs && this._shotUrl) {
+            this._burstFrames.push({ url: this._shotUrl, page: this._shotMeta?.page || "?", ts: this._shotMeta.ts });
+            break;
+          }
+        }
+        this._render();
+      }
+      if (this._burstFrames.length >= 2) {
+        // Build a downloadable WebM video from the captured frames using Canvas + MediaRecorder.
+        try {
+          const imgs = await Promise.all(
+            this._burstFrames.map(
+              (fr) =>
+                new Promise((res, rej) => {
+                  const im = new Image();
+                  im.onload = () => res(im);
+                  im.onerror = rej;
+                  im.src = fr.url;
+                })
+            )
+          );
+          const canvas = document.createElement("canvas");
+          canvas.width = imgs[0].naturalWidth || 800;
+          canvas.height = imgs[0].naturalHeight || 1280;
+          const ctx = canvas.getContext("2d");
+          if (typeof MediaRecorder !== "undefined" && canvas.captureStream) {
+            const stream = canvas.captureStream(1);
+            const rec = new MediaRecorder(stream, { mimeType: "video/webm" });
+            const chunks = [];
+            rec.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+            };
+            const done = new Promise((res) => (rec.onstop = res));
+            rec.start();
+            for (const im of imgs) {
+              ctx.drawImage(im, 0, 0, canvas.width, canvas.height);
+              await new Promise((r) => setTimeout(r, 900));
+            }
+            rec.stop();
+            await done;
+            this._burstVideoUrl = URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+          }
+        } catch (_) {
+          // Fallback: user still has the full thumbnail strip of frames.
+        }
+        this._showToast(`Opname klaar (${this._burstFrames.length} frames)!`);
+      } else {
+        this._showToast("Te weinig frames ontvangen voor opname.", true);
+      }
+    } catch (err) {
+      this._showToast(`Opname mislukt: ${err?.message || err}`, true);
+    } finally {
+      this._burstBusy = false;
+      this._burstProgress = "";
       this._render();
     }
   }
@@ -1332,9 +1410,11 @@ class HomeControlCenterPanel extends HTMLElement {
             <div class="card-sub">Maak op verzoek een live JPEG-screenshot van het scherm (inclusief rustscherm) om visuele bugs te bekijken.</div>
           </div>
           <div class="row">
-            <button class="btn btn-primary btn-sm" id="btn-take-screenshot" ${this._shotBusy ? "disabled" : ""}>${this._shotBusy ? "Bezig…" : "Maak screenshot"}</button>
+            <button class="btn btn-primary btn-sm" id="btn-take-screenshot" ${this._shotBusy || this._burstBusy ? "disabled" : ""}>${this._shotBusy ? "Bezig…" : "Maak screenshot"}</button>
+            <button class="btn btn-sm" id="btn-record-burst" ${this._burstBusy ? "disabled" : ""}>${this._burstBusy ? `🎥 Opnemen (${esc(this._burstProgress)})…` : "🎥 Video-opname"}</button>
             <button class="btn btn-sm" id="btn-fetch-logs" ${this._logsBusy ? "disabled" : ""}>${this._logsBusy ? "Logs laden…" : "📋 Logs ophalen"}</button>
             ${this._shotUrl ? `<a class="btn btn-sm" href="${this._shotUrl}" download="home-control-screenshot.jpg" style="text-decoration:none;">Download .jpg</a>` : ""}
+            ${this._burstVideoUrl ? `<a class="btn btn-sm" href="${this._burstVideoUrl}" download="home-control-opname.webm" style="text-decoration:none;">Download .webm</a>` : ""}
           </div>
         </div>
         ${
@@ -1346,6 +1426,16 @@ class HomeControlCenterPanel extends HTMLElement {
                 </div>
               </div>`
             : `<div style="font-size:12px;opacity:0.7;">${this._shotPending ? "Wachten tot het scherm de screenshot uploadt (meestal 2–5 sec)…" : "Nog geen screenshot opgehaald."}</div>`
+        }
+        ${
+          this._burstFrames?.length
+            ? `<div style="margin-top:12px;">
+                <div style="font-size:12px;opacity:0.75;margin-bottom:6px;">Video-opname (${this._burstFrames.length} frames)</div>
+                <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;">
+                  ${this._burstFrames.map((fr, i) => `<div style="flex:0 0 auto;text-align:center;"><img src="${fr.url}" style="height:120px;border-radius:8px;border:1px solid var(--divider-color,rgba(255,255,255,0.12));display:block;"/><span style="font-size:10px;opacity:0.7;">#${i + 1} ${esc(fr.page)}</span></div>`).join("")}
+                </div>
+              </div>`
+            : ""
         }
         ${
           this._logsText
@@ -1856,6 +1946,9 @@ class HomeControlCenterPanel extends HTMLElement {
     });
     on("#btn-take-screenshot", "click", () => {
       this._requestScreenshot();
+    });
+    on("#btn-record-burst", "click", () => {
+      this._recordVideoBurst();
     });
     on("#btn-fetch-logs", "click", () => {
       this._requestDeviceLogs();

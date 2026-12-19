@@ -643,7 +643,7 @@ def _convert_camera_image(raw_bytes: bytes, width: int, height: int, fmt: str) -
             j += 2
         return bytes(out), "application/octet-stream"
     except Exception:  # noqa: BLE001
-        _LOGGER.debug("Camera snapshot conversion failed", exc_info=True)
+        _LOGGER.warning("Camera snapshot conversion failed", exc_info=True)
         return None
 
 
@@ -663,6 +663,7 @@ async def async_get_camera_snapshot(
             if isinstance(vw, dict) and vw.get("id"):
                 allowed_ids.add(vw["id"])
     if entity_id not in allowed_ids:
+        _LOGGER.warning("Camera snapshot rejected (not in allowed_ids): %s", entity_id)
         return None
     w = max(80, min(MAX_SNAP_W, width))
     h = max(60, min(MAX_SNAP_H, height))
@@ -671,10 +672,10 @@ async def async_get_camera_snapshot(
     try:
         from homeassistant.components.camera import async_get_image  # noqa: PLC0415
 
-        image = await async_get_image(hass, entity_id, timeout=6)
+        image = await async_get_image(hass, entity_id, timeout=12)
         raw = image.content if image else b""
     except Exception:  # noqa: BLE001
-        _LOGGER.debug("Failed fetching snapshot from %s", entity_id, exc_info=True)
+        _LOGGER.warning("Failed fetching snapshot from %s", entity_id, exc_info=True)
         return None
     if not raw:
         return None
